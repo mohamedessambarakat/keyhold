@@ -25,13 +25,20 @@ xattr -dr com.apple.quarantine /Applications/Keyhold.app
 
 ## Build from source
 
-Needs Node 24+ and Rust (stable).
+Needs Node 24+ and Rust (stable). Dev builds (`npm run tauri dev`) keep their data in a separate `com.essam.keyhold.dev` folder and use port 7458, so they never touch an installed Keyhold.
 
 ```
 npm install
 npm run tauri dev      # run
 npm run tauri build    # installer in src-tauri/target/release/bundle
 ```
+
+## Settings
+
+The gear next to **Lock** opens Settings:
+- **Change master password.** Re-encrypts the vault under the new password. Backups you saved earlier keep opening with the old one.
+- **Encrypted backup.** Saves a copy of the vault wherever you choose. It opens with your master password.
+- **Export as CSV.** Every login in plain text, in Bitwarden's format, for moving to another password manager. It asks for your master password first. Delete the file after importing it.
 
 ## How your data is protected
 

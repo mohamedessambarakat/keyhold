@@ -91,6 +91,14 @@ export interface AgentStatus {
   activity: Activity[];
 }
 
+export interface Preset {
+  label: string;
+  host: string;
+  name: string;
+  auth: Auth;
+  keyHint: string;
+}
+
 export interface ApproveInput {
   requestId: string | null;
   name: string;
@@ -124,6 +132,10 @@ export const api = {
   agentRemoveGrant: (id: string) => invoke<void>("agent_remove_grant", { id }),
   agentResumeGrant: (id: string) => invoke<void>("agent_resume_grant", { id }),
   agentPreset: (host: string) => invoke<{ host: string; name: string; auth: Auth }>("agent_preset", { host }),
+  agentPresets: () => invoke<Preset[]>("agent_presets"),
+  changeMasterPassword: (current: string, next: string) => invoke<void>("change_master_password", { current, new: next }),
+  exportBackup: () => invoke<string | null>("export_backup"),
+  exportCsv: (password: string) => invoke<string | null>("export_csv", { password }),
   onAgentChanged: (fn: () => void) => listen("agent-changed", fn),
   onLocked: (fn: () => void) => listen("locked", fn),
 };

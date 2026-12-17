@@ -28,7 +28,8 @@ use zeroize::Zeroizing;
 
 use crate::vault::{Auth, Grant, Vault};
 
-pub const DEFAULT_PORT: u16 = 7457;
+/// Dev builds listen on their own port so they can run beside the installed app.
+pub const DEFAULT_PORT: u16 = if cfg!(debug_assertions) { 7458 } else { 7457 };
 const MAX_BODY: usize = 10 * 1024 * 1024;
 const MAX_TOOL_TEXT: usize = 60_000;
 const MAX_PENDING: usize = 20;
@@ -999,31 +1000,56 @@ fn is_reserved_header(name: &str) -> bool {
         || n.starts_with("sec-")
 }
 
-fn is_known_service(host: &str) -> bool {
-    matches!(
-        host,
-        "api.github.com" | "api.openai.com" | "api.anthropic.com" | "api.stripe.com" | "api.vercel.com"
-            | "api.cloudflare.com" | "generativelanguage.googleapis.com"
-    )
+/// A well-known API: everything needed to approve it in one click, plus where the user
+/// gets a key for it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preset {
+    pub label: &'static str,
+    pub host: &'static str,
+    pub name: &'static str,
+    pub auth: Auth,
+    /// What to save in the login's password field, in plain words.
+    pub key_hint: &'static str,
 }
 
-/// Sensible defaults for well-known APIs, so approving them is one click.
-pub fn preset_for(host: &str) -> (String, Auth) {
+pub fn presets() -> Vec<Preset> {
     let header = |n: &str| Auth::Header { name: n.into() };
-    match host {
-        "api.github.com" => ("github".into(), Auth::Bearer),
-        "api.openai.com" => ("openai".into(), Auth::Bearer),
-        "api.anthropic.com" => ("anthropic".into(), header("x-api-key")),
-        "api.stripe.com" => ("stripe".into(), Auth::Bearer),
-        "api.vercel.com" => ("vercel".into(), Auth::Bearer),
-        "api.cloudflare.com" => ("cloudflare".into(), Auth::Bearer),
-        "generativelanguage.googleapis.com" => ("gemini".into(), header("x-goog-api-key")),
-        _ => {
-            let parts: Vec<&str> = host.split(':').next().unwrap_or(host).split('.').collect();
-            let base = if parts.len() >= 2 { parts[parts.len() - 2] } else { host };
-            (slug(base), Auth::Bearer)
-        }
+    let query = |n: &str| Auth::Query { name: n.into() };
+    vec![
+        Preset { label: "GitHub", host: "api.github.com", name: "github", auth: Auth::Bearer,
+            key_hint: "A personal access token from GitHub → Settings → Developer settings → Personal access tokens." },
+        Preset { label: "OpenAI", host: "api.openai.com", name: "openai", auth: Auth::Bearer,
+            key_hint: "An API key from platform.openai.com → API keys (starts with sk-)." },
+        Preset { label: "Anthropic", host: "api.anthropic.com", name: "anthropic", auth: header("x-api-key"),
+            key_hint: "An API key from console.anthropic.com → API keys (starts with sk-ant-)." },
+        Preset { label: "Google Gemini", host: "generativelanguage.googleapis.com", name: "gemini", auth: header("x-goog-api-key"),
+            key_hint: "An API key from aistudio.google.com → Get API key." },
+        Preset { label: "Instagram Graph API", host: "graph.instagram.com", name: "instagram", auth: query("access_token"),
+            key_hint: "An Instagram access token from the Meta developer dashboard (Business or Creator accounts). Your Instagram password won't work here." },
+        Preset { label: "Facebook Graph API", host: "graph.facebook.com", name: "facebook", auth: query("access_token"),
+            key_hint: "An access token from the Meta developer dashboard. Your Facebook password won't work here." },
+        Preset { label: "Stripe", host: "api.stripe.com", name: "stripe", auth: Auth::Bearer,
+            key_hint: "A secret or restricted key from dashboard.stripe.com → Developers → API keys." },
+        Preset { label: "Vercel", host: "api.vercel.com", name: "vercel", auth: Auth::Bearer,
+            key_hint: "A token from vercel.com → Account settings → Tokens." },
+        Preset { label: "Cloudflare", host: "api.cloudflare.com", name: "cloudflare", auth: Auth::Bearer,
+            key_hint: "An API token from dash.cloudflare.com → My Profile → API Tokens." },
+    ]
+}
+
+fn is_known_service(host: &str) -> bool {
+    presets().iter().any(|p| p.host == host)
+}
+
+/// Sensible defaults for a host: the preset if Keyhold knows it, else a guess.
+pub fn preset_for(host: &str) -> (String, Auth) {
+    if let Some(p) = presets().into_iter().find(|p| p.host == host) {
+        return (p.name.into(), p.auth);
     }
+    let parts: Vec<&str> = host.split(':').next().unwrap_or(host).split('.').collect();
+    let base = if parts.len() >= 2 { parts[parts.len() - 2] } else { host };
+    (slug(base), Auth::Bearer)
 }
 
 pub fn new_grant(name: &str, item_id: &str, host: &str, auth: Auth) -> Result<Grant, String> {

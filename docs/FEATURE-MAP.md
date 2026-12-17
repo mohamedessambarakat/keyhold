@@ -12,9 +12,14 @@
 | New login | Right pane | `+` in the sidebar or Ctrl+N |
 | Edit login | Right pane | Edit in login details; Esc cancels |
 | Delete login | Login details | Trash button; Undo in the toast |
+| Settings | Right pane | Gear button next to Lock in the sidebar footer |
+| Change master password | Settings → Master password | Current password, then the new one twice |
+| Encrypted backup | Settings → Export | Save encrypted backup; pick where in the Save dialog |
+| CSV export | Settings → Export | Export as CSV (unencrypted), then your master password |
 | Agent access | Right pane | **Agent access** in the sidebar footer; a badge counts requests waiting |
 | Connect an agent | Agent access → Agents | Connect / Disconnect per agent; Copy setup for others |
-| Approve or deny a request | Agent access, top | Pick the login, check host and "Sent as", then Approve or Deny |
-| Approved access | Agent access → Approved access | Trash button removes it, with Undo; Add access adds one by hand |
+| Getting started | Agent access, top | Checklist that ticks itself off; hidden once all three steps are done |
+| Approve or deny a request | Agent access, top | Pick the login that holds the key; Details shows host and "Sent as" |
+| What agents can use | Agent access → What agents can use | Trash button removes one, with Undo; Add access: pick a service and the login holding its key |
 | Recent activity | Agent access → Recent activity | Last 20 agent requests with their result |
 | Reset agent token | Agent access, bottom | Cuts off every agent; reconnects the ones Keyhold set up |

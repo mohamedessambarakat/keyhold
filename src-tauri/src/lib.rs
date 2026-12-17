@@ -2,6 +2,7 @@ mod agent;
 mod agent_commands;
 mod connect;
 mod idle;
+mod settings_commands;
 mod totp;
 mod vault;
 
@@ -73,6 +74,18 @@ struct ItemInput {
     url: String,
     totp: String,
     notes: String,
+}
+
+/// Where the vault and settings live. Dev builds get their own folder, so running or
+/// testing a dev build can never touch the installed app's vault.
+pub(crate) fn data_dir(app: &AppHandle) -> tauri::Result<PathBuf> {
+    let dir = app.path().app_data_dir()?;
+    if cfg!(debug_assertions) {
+        let name = format!("{}.dev", dir.file_name().and_then(|n| n.to_str()).unwrap_or("keyhold"));
+        Ok(dir.with_file_name(name))
+    } else {
+        Ok(dir)
+    }
 }
 
 pub(crate) fn now_secs() -> u64 {
@@ -286,17 +299,27 @@ fn spawn_auto_lock(app: AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
-        // Two copies would each hold their own item list and overwrite each other's saves.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let mut builder = tauri::Builder::default();
+    // Two copies would each hold their own item list and overwrite each other's saves. Dev
+    // builds have their own data folder, so they may run beside the installed app.
+    if !cfg!(debug_assertions) {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.unminimize();
                 let _ = w.set_focus();
             }
-        }))
+        }));
+    }
+    builder
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
-            let path = app.path().app_data_dir()?.join("vault.keyhold");
+            let path = data_dir(app.handle())?.join("vault.keyhold");
+            if cfg!(debug_assertions)
+                && let Some(w) = app.get_webview_window("main")
+            {
+                let _ = w.set_title("Keyhold (dev)");
+            }
             let state = AppState {
                 path,
                 vault: Arc::new(Mutex::new(None)),
@@ -337,7 +360,11 @@ pub fn run() {
             agent_commands::agent_deny,
             agent_commands::agent_remove_grant,
             agent_commands::agent_resume_grant,
-            agent_commands::agent_preset
+            settings_commands::change_master_password,
+            settings_commands::export_backup,
+            settings_commands::export_csv,
+            agent_commands::agent_preset,
+            agent_commands::agent_presets
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

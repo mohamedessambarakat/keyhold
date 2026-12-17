@@ -307,9 +307,85 @@ impl Vault {
         Ok(())
     }
 
-    /// Encrypts with a fresh nonce and replaces the file atomically, so a crash mid-save
-    /// leaves the previous vault intact.
-    fn save(&self) -> Result<(), Error> {
+    /// What checking or changing the master password needs, copied out so the slow
+    /// Argon2id work can run without holding the vault lock.
+    pub fn key_check(&self) -> KeyCheck {
+        KeyCheck { salt: self.salt, kdf: self.kdf, key: self.key.clone() }
+    }
+
+    /// Swaps in a key prepared by [`KeyCheck::rekey`] and saves. Refused if the vault was
+    /// re-keyed by someone else in the meantime.
+    pub fn apply_rekey(&mut self, rekey: Rekey) -> Result<(), Error> {
+        if !keys_equal(&self.key, &rekey.old_key) {
+            return Err(Error::Invalid("The master password changed meanwhile. Try again.".into()));
+        }
+        let old = (self.salt, std::mem::replace(&mut self.key, rekey.key), self.kdf);
+        self.salt = rekey.salt;
+        self.kdf = DEFAULT_KDF;
+        if let Err(e) = self.save() {
+            (self.salt, self.key, self.kdf) = old;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn verify_password(&self, password: &str) -> bool {
+        self.key_check().verify(password)
+    }
+
+    /// Re-encrypts the vault under a new master password, with a fresh salt. The app splits
+    /// this into key_check / rekey / apply_rekey to keep the lock short; tests use this.
+    #[cfg(test)]
+    pub fn change_password(&mut self, current: &str, new: &str) -> Result<(), Error> {
+        let rekey = self.key_check().rekey(current, new)?;
+        self.apply_rekey(rekey)
+    }
+
+    /// Writes an encrypted copy of the vault to `dest`. It opens with the same master password.
+    pub fn export_backup(&self, dest: &Path) -> Result<(), Error> {
+        write_atomic(dest, &self.encrypted_bytes()?)
+    }
+
+    /// Every login as CSV in Bitwarden's import format, which most password managers read.
+    /// The result is plain text: the caller must make sure the user meant it.
+    pub fn export_csv(&self) -> Zeroizing<String> {
+        const HEADER: &str = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp\n";
+        // Sized up front and written in place: temporaries or a growing buffer would leave
+        // plaintext copies behind in freed memory.
+        let size: usize = self.contents.items.iter().map(|i| {
+            2 * (i.title.len() + i.notes.len() + i.url.len() + i.username.len() + i.password.len() + i.totp.len()) + 40
+        }).sum();
+        let mut out = Zeroizing::new(String::with_capacity(HEADER.len() + size));
+        out.push_str(HEADER);
+        let quoted = |out: &mut String, s: &str| {
+            out.push('"');
+            for c in s.chars() {
+                if c == '"' {
+                    out.push('"');
+                }
+                out.push(c);
+            }
+            out.push('"');
+        };
+        for i in &self.contents.items {
+            out.push_str(",,login,");
+            quoted(&mut out, &i.title);
+            out.push(',');
+            quoted(&mut out, &i.notes);
+            out.push_str(",,0,");
+            for (n, f) in [&i.url, &i.username, &i.password, &i.totp].into_iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                quoted(&mut out, f);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn encrypted_bytes(&self) -> Result<Vec<u8>, Error> {
         // Size the buffer up front: a growing Vec would leave stale plaintext copies in freed memory.
         let estimate: usize = self.contents.items.iter().map(|i| {
             i.id.len() + i.title.len() + i.username.len() + i.password.len() + i.url.len() + i.totp.len() + i.notes.len()
@@ -331,20 +407,65 @@ impl Vault {
             nonce: Base64::encode_string(&nonce),
             ciphertext: Base64::encode_string(&ciphertext),
         };
-        let json = serde_json::to_vec(&env).map_err(|e| Error::Corrupt(e.to_string()))?;
-
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = self.path.with_extension("keyhold.tmp");
-        {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, &self.path)?;
-        Ok(())
+        serde_json::to_vec(&env).map_err(|e| Error::Corrupt(e.to_string()))
     }
+
+    /// Encrypts with a fresh nonce and replaces the file atomically, so a crash mid-save
+    /// leaves the previous vault intact.
+    fn save(&self) -> Result<(), Error> {
+        write_atomic(&self.path, &self.encrypted_bytes()?)
+    }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("keyhold.tmp");
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub struct KeyCheck {
+    salt: [u8; 16],
+    kdf: Kdf,
+    key: Zeroizing<[u8; 32]>,
+}
+
+pub struct Rekey {
+    old_key: Zeroizing<[u8; 32]>,
+    salt: [u8; 16],
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl KeyCheck {
+    /// Whether `password` is the vault's master password. Slow (Argon2id) by design.
+    pub fn verify(&self, password: &str) -> bool {
+        derive_key(password, &self.salt, self.kdf).is_ok_and(|k| keys_equal(&k, &self.key))
+    }
+
+    /// Checks the current password and derives the key for the new one, with a fresh salt.
+    pub fn rekey(self, current: &str, new: &str) -> Result<Rekey, Error> {
+        if !self.verify(current) {
+            return Err(Error::Invalid("Your current master password isn't right.".into()));
+        }
+        if new.chars().count() < MIN_PASSWORD_LEN {
+            return Err(Error::PasswordTooShort);
+        }
+        let mut salt = [0u8; 16];
+        random(&mut salt);
+        let key = derive_key(new, &salt, DEFAULT_KDF)?;
+        Ok(Rekey { old_key: self.key, salt, key })
+    }
+}
+
+fn keys_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn header_aad(kdf: Kdf, salt: &[u8]) -> Vec<u8> {
@@ -515,6 +636,53 @@ mod tests {
         vault.add_grant(grant("example", "a")).unwrap();
         vault.remove("a").unwrap();
         assert!(Vault::open(&path, PW).unwrap().grants().is_empty());
+    }
+
+    #[test]
+    fn changing_the_master_password_reencrypts_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut vault) = new_vault(&dir);
+        vault.upsert(login("a")).unwrap();
+        assert!(vault.change_password("wrong one", "a brand new pass").is_err());
+        assert!(vault.change_password(PW, "short").is_err());
+        vault.change_password(PW, "a brand new pass").unwrap();
+        assert_eq!(Vault::open(&path, PW).err(), Some(Error::WrongPasswordOrDamaged));
+        assert_eq!(Vault::open(&path, "a brand new pass").unwrap().items().len(), 1);
+        assert!(vault.verify_password("a brand new pass") && !vault.verify_password(PW));
+    }
+
+    #[test]
+    fn a_stale_rekey_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut vault) = new_vault(&dir);
+        let stale = vault.key_check().rekey(PW, "first new password").unwrap();
+        vault.change_password(PW, "second new password").unwrap();
+        assert!(vault.apply_rekey(stale).is_err());
+        assert!(Vault::open(&path, "second new password").is_ok());
+    }
+
+    #[test]
+    fn backup_opens_with_the_same_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut vault) = new_vault(&dir);
+        vault.upsert(login("a")).unwrap();
+        let backup = dir.path().join("backup.keyhold");
+        vault.export_backup(&backup).unwrap();
+        assert_eq!(Vault::open(&backup, PW).unwrap().item("a").unwrap().password, "s3cret-pass");
+    }
+
+    #[test]
+    fn csv_export_quotes_every_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut vault) = new_vault(&dir);
+        let mut item = login("a");
+        item.title = "Say \"hi\", ok".into();
+        item.notes = "line one\nline two".into();
+        vault.upsert(item).unwrap();
+        let csv = vault.export_csv();
+        let mut lines = csv.lines();
+        assert!(lines.next().unwrap().starts_with("folder,favorite,type,name"));
+        assert!(csv.contains(",,login,\"Say \"\"hi\"\", ok\",\"line one\nline two\",,0,\"\",\"user@example.com\",\"s3cret-pass\",\"\""), "{}", csv.as_str());
     }
 
     #[test]

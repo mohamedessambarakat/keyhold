@@ -38,7 +38,7 @@ fn new_token() -> String {
 
 impl AgentRuntime {
     pub fn new(app: &AppHandle, state: &AppState) -> Result<AgentRuntime, Box<dyn std::error::Error>> {
-        let settings_path = app.path().app_data_dir()?.join("agent.json");
+        let settings_path = crate::data_dir(app)?.join("agent.json");
         let mut settings: Settings =
             fs::read(&settings_path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         if settings.token.is_empty() {
@@ -62,7 +62,7 @@ impl AgentRuntime {
             server: Mutex::new(None),
             settings_path,
             settings: Mutex::new(settings),
-            paths: Paths { home: app.path().home_dir()? },
+            paths: Paths::new(app.path().home_dir()?, crate::data_dir(app)?),
         };
         runtime.save_settings()?;
         Ok(runtime)
@@ -258,6 +258,12 @@ pub struct Preset {
     host: String,
     name: String,
     auth: Auth,
+}
+
+/// The services Keyhold knows, for the "Which service?" picker.
+#[tauri::command]
+pub fn agent_presets() -> Vec<agent::Preset> {
+    agent::presets()
 }
 
 /// Fills the Add access form once the user has typed a host.

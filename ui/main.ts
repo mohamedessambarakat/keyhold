@@ -3,6 +3,7 @@ import "@fontsource-variable/geist-mono";
 import "./styles.css";
 import {
   Bot,
+  Settings,
   Copy,
   Eye,
   EyeOff,
@@ -17,6 +18,7 @@ import {
 import { api, errorText, type CopyField, type Item, type ItemSummary } from "./api";
 import { loadStatus, pendingCount, renderAgentScreen } from "./agents";
 import { busy, button, clearToasts, h, icon, toast } from "./dom";
+import { renderSettings } from "./settings";
 
 const root = document.getElementById("app")!;
 
@@ -24,7 +26,7 @@ let items: ItemSummary[] = [];
 let selectedId: string | null = null;
 let query = "";
 let codeTimer: number | undefined;
-let view: "items" | "agent" = "items";
+let view: "items" | "agent" | "settings" = "items";
 
 // ---------- screens ----------
 
@@ -92,7 +94,7 @@ function showLock(exists: boolean) {
     e.preventDefault();
     error.textContent = "";
     if (creating) {
-      if (pw.value.length < 10) return void (error.textContent = "Use at least 10 characters.");
+      if ([...pw.value].length < 10) return void (error.textContent = "Use at least 10 characters.");
       if (pw.value !== confirm!.value) return void (error.textContent = "The two passwords don't match.");
     } else if (!pw.value) {
       return void (error.textContent = "Enter your master password.");
@@ -163,7 +165,16 @@ async function showApp() {
             "div",
             { class: "lock-row" },
             button({ label: "Lock", icon: Lock, onClick: () => void api.lock() }),
-            h("kbd", {}, "Ctrl L"),
+            h(
+              "div",
+              { class: "lock-row-end" },
+              h("kbd", {}, "Ctrl L"),
+              (() => {
+                const b = button({ label: "Settings", icon: Settings, iconOnly: true, onClick: () => showSettings() });
+                b.id = "settings-nav";
+                return b;
+              })(),
+            ),
           ),
         ),
       ),
@@ -178,9 +189,18 @@ async function showApp() {
   else renderEmpty();
 }
 
-function setView(v: "items" | "agent") {
+function setView(v: "items" | "agent" | "settings") {
   view = v;
   document.getElementById("agent-nav")?.setAttribute("aria-current", String(v === "agent"));
+  document.getElementById("settings-nav")?.setAttribute("aria-current", String(v === "settings"));
+}
+
+function showSettings() {
+  stopCode();
+  selectedId = null;
+  setView("settings");
+  renderList();
+  renderSettings(pane());
 }
 
 function renderAgentBadge() {

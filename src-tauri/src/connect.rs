@@ -9,7 +9,12 @@ use std::process::Command;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-const ENTRY: &str = "keyhold";
+/// Dev builds register under their own name so testing never rewrites the entry the
+/// installed app's agents rely on.
+const ENTRY: &str = if cfg!(debug_assertions) { "keyhold-dev" } else { "keyhold" };
+
+const SANDBOX_MSG: &str =
+    "Dev builds don't change your real Claude Code config. Set KEYHOLD_DEV_REAL_AGENTS=1 to allow it.";
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +27,20 @@ pub struct AgentInfo {
 
 pub struct Paths {
     pub home: PathBuf,
+    /// Dev builds edit a sandbox instead of the user's real agent configs, unless the
+    /// developer opts in with KEYHOLD_DEV_REAL_AGENTS=1.
+    pub sandboxed: bool,
+}
+
+impl Paths {
+    pub fn new(real_home: PathBuf, dev_data_dir: PathBuf) -> Paths {
+        let real = !cfg!(debug_assertions) || std::env::var("KEYHOLD_DEV_REAL_AGENTS").is_ok_and(|v| v == "1");
+        if real {
+            Paths { home: real_home, sandboxed: false }
+        } else {
+            Paths { home: dev_data_dir.join("agent-home"), sandboxed: true }
+        }
+    }
 }
 
 impl Paths {
@@ -29,7 +48,8 @@ impl Paths {
         self.home.join(".claude.json")
     }
     fn codex_dir(&self) -> PathBuf {
-        std::env::var_os("CODEX_HOME").map(PathBuf::from).unwrap_or_else(|| self.home.join(".codex"))
+        let env = if self.sandboxed { None } else { std::env::var_os("CODEX_HOME") };
+        env.map(PathBuf::from).unwrap_or_else(|| self.home.join(".codex"))
     }
     fn codex_toml(&self) -> PathBuf {
         self.codex_dir().join("config.toml")
@@ -44,7 +64,7 @@ pub fn list(p: &Paths) -> Vec<AgentInfo> {
         AgentInfo {
             id: "claude-code",
             name: "Claude Code",
-            installed: p.claude_json().exists() || claude_command().is_some(),
+            installed: p.claude_json().exists() || (!p.sandboxed && claude_command().is_some()),
             connected: json_has_entry(&p.claude_json(), &["mcpServers"]),
         },
         AgentInfo {
@@ -64,6 +84,7 @@ pub fn list(p: &Paths) -> Vec<AgentInfo> {
 
 pub fn connect(p: &Paths, id: &str, url: &str, token: &str) -> Result<(), String> {
     match id {
+        "claude-code" if p.sandboxed => Err(SANDBOX_MSG.into()),
         "claude-code" => {
             // Claude Code rewrites ~/.claude.json constantly; its own CLI is the safe writer.
             let _ = run_claude(&["mcp", "remove", ENTRY, "--scope", "user"]);
@@ -79,6 +100,7 @@ pub fn connect(p: &Paths, id: &str, url: &str, token: &str) -> Result<(), String
 
 pub fn disconnect(p: &Paths, id: &str) -> Result<(), String> {
     match id {
+        "claude-code" if p.sandboxed => Err(SANDBOX_MSG.into()),
         "claude-code" => run_claude(&["mcp", "remove", ENTRY, "--scope", "user"]),
         "codex" => edit_codex(&p.codex_toml(), None),
         "cursor" => edit_json(&p.cursor_json(), None),
@@ -248,19 +270,27 @@ pub fn write_private(path: &Path, contents: &[u8]) -> Result<(), String> {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let tmp = path.with_extension("keyhold-tmp");
-    // A leftover temp file would keep its old permissions; start fresh.
+    // A leftover temp file would keep its old permissions; start fresh, and refuse to
+    // follow anything planted in its place between the delete and the create.
     let _ = fs::remove_file(&tmp);
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
     let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
-    f.write_all(contents).and_then(|_| f.sync_all()).map_err(|e| e.to_string())?;
+    let written = f.write_all(contents).and_then(|_| f.sync_all());
     drop(f);
-    fs::rename(&tmp, path).map_err(|e| format!("Couldn't write {}: {e}", path.display()))
+    // Never leave the temp file behind: for an export it holds every password in clear.
+    let result = written
+        .map_err(|e| e.to_string())
+        .and_then(|_| fs::rename(&tmp, path).map_err(|e| format!("Couldn't write {}: {e}. Is it open in another app?", path.display())));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -279,7 +309,7 @@ mod tests {
         edit_codex(&path, Some((URL, "tok"))).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("# my settings") && text.contains("[mcp_servers.other]"));
-        assert!(text.contains("[mcp_servers.keyhold]"));
+        assert!(text.contains(&format!("[mcp_servers.{ENTRY}]")));
         assert!(text.contains(r#"http_headers = { Authorization = "Bearer tok", X-Keyhold-Agent = "Codex" }"#), "{text}");
         assert!(toml_has_entry(&path));
 
@@ -306,7 +336,7 @@ mod tests {
         let v: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["zeta", "mcpServers", "alpha"]);
-        assert_eq!(v["mcpServers"]["keyhold"]["headers"]["Authorization"], "Bearer tok");
+        assert_eq!(v["mcpServers"][ENTRY]["headers"]["Authorization"], "Bearer tok");
         assert_eq!(v["mcpServers"]["other"]["command"], "x");
         edit_json(&path, None).unwrap();
         assert!(!json_has_entry(&path, &["mcpServers"]));
@@ -335,6 +365,17 @@ mod tests {
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert!(json_has_entry(&real, &["mcpServers"]));
         assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory in the way makes the final rename fail.
+        let target = dir.path().join("export.csv");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("keep"), "x").unwrap();
+        assert!(write_private(&target, b"secret,row").is_err());
+        assert!(!dir.path().join("export.keyhold-tmp").exists());
     }
 
     #[test]
