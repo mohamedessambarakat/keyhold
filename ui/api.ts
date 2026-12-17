@@ -130,6 +130,17 @@ export interface Preset {
   keyHint: string;
 }
 
+export interface ImportResult {
+  ids: string[];
+  /** Already in Keyhold. */
+  existing: number;
+  /** The same login more than once in the file; imported once. */
+  repeated: number;
+  skipped: number;
+  at: number;
+  file: string;
+}
+
 export interface ApproveInput {
   requestId: string | null;
   name: string;
@@ -147,6 +158,7 @@ export const api = {
   getItem: (id: string) => invoke<Item>("get_item", { id }),
   saveItem: (input: ItemInput) => invoke<SaveResult>("save_item", { input }),
   detectService: (password: string, url: string) => invoke<Detection>("detect_service", { password, url }),
+  generatePassword: (length: number, symbols: boolean) => invoke<string>("generate_password", { length, symbols }),
   itemSharing: (id: string) => invoke<Sharing | null>("item_sharing", { id }),
   deleteItem: (id: string) => invoke<void>("delete_item", { id }),
   restoreItem: (item: Item) => invoke<void>("restore_item", { item }),
@@ -173,6 +185,8 @@ export const api = {
   checkUpdate: () => invoke<{ current: string; available: string | null; notes: string | null }>("check_update"),
   installUpdate: () => invoke<void>("install_update"),
   exportCsv: (password: string) => invoke<string | null>("export_csv", { password }),
+  importCsv: () => invoke<ImportResult | null>("import_csv"),
+  undoImport: (ids: string[], at: number) => invoke<number>("undo_import", { ids, at }),
   onAgentChanged: (fn: () => void) => listen("agent-changed", fn),
   onLocked: (fn: () => void) => listen("locked", fn),
 };

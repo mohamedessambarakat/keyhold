@@ -41,6 +41,7 @@ Keyhold checks for a new version when it starts. When one is available, an **Upd
 
 The gear next to **Lock** opens Settings:
 - **Change master password.** Re-encrypts the vault under the new password. Backups you saved earlier keep opening with the old one.
+- **Import.** Reads a CSV export from Bitwarden, 1Password, LastPass, Chrome, Edge or Firefox. Logins already in Keyhold are skipped, and the toast offers Undo. Imported logins aren't shared with agents. Delete the CSV afterwards.
 - **Encrypted backup.** Saves a copy of the vault wherever you choose. It opens with your master password.
 - **Export as CSV.** Every login in plain text, in Bitwarden's format, for moving to another password manager. It asks for your master password first. Delete the file after importing it.
 
@@ -49,7 +50,7 @@ The gear next to **Lock** opens Settings:
 - One encrypted file: `vault.keyhold` in the app data folder (Windows: `%APPDATA%\com.essam.keyhold`, macOS: `~/Library/Application Support/com.essam.keyhold`).
 - The master password goes through Argon2id (64 MiB, 3 passes) to make the key. The vault is encrypted with XChaCha20-Poly1305. The file header (key settings and salt) is authenticated, so tampering makes the file refuse to open.
 - The master password can't be recovered. Losing it means losing the vault.
-- Locks after 5 minutes away from the computer (no keyboard or mouse anywhere), or with Ctrl+L. Agent requests never keep it unlocked. Copied passwords and codes leave the clipboard after 30 seconds and stay out of clipboard history.
+- Locks after 5 minutes away from the computer (no keyboard or mouse anywhere), as soon as the computer wakes from sleep, or with Ctrl+L. Agent requests never keep it unlocked. Copied passwords and codes leave the clipboard after 30 seconds and stay out of clipboard history.
 - Back up `vault.keyhold` by copying it. The copy is useless without the master password.
 
 ## Agent access
@@ -62,7 +63,7 @@ AI agents (Claude Code, Codex, Cursor or any MCP-capable agent) can *use* your l
    - **Website logins** (for example your Instagram password, off until you switch it on): the agent calls `open_browser`, goes to the sign-in page in Keyhold's browser with its own browser tool, then calls `log_in`. Keyhold shows you the exact page and waits for **Allow**. Then it checks the page is really that site (https, same owner) and fills the username, password and 2FA code itself. Change-password and sign-up pages are refused.
 3. Keys Keyhold doesn't recognize: the agent asks with `request_access`, and you approve it in one click under Agent access.
 
-Website logins need Google Chrome or Microsoft Edge. Keyhold runs it with its own profile, so it never touches your everyday browser. Agent access listens on `127.0.0.1:7457`, this computer only.
+Website logins need Google Chrome or Microsoft Edge. Keyhold runs it with its own profile, so it never touches your everyday browser. That profile starts empty each time and is wiped when Keyhold locks, so no logged-in session outlives the unlocked vault. Agents can only open it while Keyhold is unlocked. Agent access listens on `127.0.0.1:7457`, this computer only.
 
 Keyhold sends each request over HTTPS to the approved host only, attaches the password itself and removes it from the response. Scripts can use the same access at `http://127.0.0.1:7457/proxy/<name>/<path>` with the `X-Keyhold-Token` header.
 

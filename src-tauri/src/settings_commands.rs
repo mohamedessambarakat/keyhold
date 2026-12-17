@@ -1,4 +1,4 @@
-//! Settings screen: change the master password and export the vault.
+//! Settings screen: change the master password, import, and export the vault.
 
 use std::path::PathBuf;
 
@@ -98,6 +98,100 @@ pub async fn export_csv(password: String, app: AppHandle) -> CmdResult<Option<St
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ImportResult {
+    /// Ids of the new logins, so the import can be undone.
+    ids: Vec<String>,
+    /// Already in Keyhold (same site, username and password).
+    existing: usize,
+    /// The same login more than once in the file; imported once.
+    repeated: usize,
+    /// When the import was saved, so Undo can leave logins edited since then alone.
+    at: u64,
+    /// Rows that aren't logins or have nothing to save.
+    skipped: usize,
+    file: String,
+}
+
+/// Imports logins from another password manager's CSV export. `None` means the user
+/// cancelled the file picker. Imported logins are never shared with agents.
+#[tauri::command]
+pub async fn import_csv(app: AppHandle) -> CmdResult<Option<ImportResult>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = app.dialog().file();
+        if let Some(w) = app.get_webview_window("main") {
+            dialog = dialog.set_parent(&w);
+        }
+        let Some(path) = dialog
+            .set_title("Import logins from a CSV export")
+            .add_filter("CSV", &["csv"])
+            .blocking_pick_file()
+            .and_then(|p| p.as_path().map(|p| p.to_path_buf()))
+        else {
+            return Ok(None);
+        };
+        let bytes = Zeroizing::new(std::fs::read(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?);
+        let text = std::str::from_utf8(&bytes).map_err(|_| "That file isn't a text CSV export. Export a CSV from your password manager and pick that.".to_string())?;
+        let parsed = crate::import::logins_from_csv(text)?;
+        let state = app.state::<AppState>();
+        let mut skipped = parsed.skipped;
+        let (mut existing, mut repeated) = (0, 0);
+        let at = crate::now_secs();
+        let ids = state.with_vault(|v| {
+            let mut fresh: Vec<crate::vault::Item> = Vec::new();
+            for item in parsed.items {
+                let Ok(mut item) = crate::validated(item) else {
+                    skipped += 1;
+                    continue;
+                };
+                if v.items().iter().any(|i| crate::import::same_login(i, &item)) {
+                    existing += 1;
+                } else if fresh.iter().any(|i| crate::import::same_login(i, &item)) {
+                    repeated += 1;
+                } else {
+                    item.updated_at = at;
+                    fresh.push(item);
+                }
+            }
+            let ids = fresh.iter().map(|i| i.id.clone()).collect();
+            v.add_many(fresh).map_err(|e| e.to_string())?;
+            Ok(ids)
+        })?;
+        Ok(Some(ImportResult { ids, existing, repeated, at, skipped, file: path.display().to_string() }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Undoes an import: removes the logins it added, except any edited since.
+#[tauri::command]
+pub async fn undo_import(ids: Vec<String>, at: u64, app: AppHandle) -> CmdResult<usize> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().with_vault(|v| {
+            let untouched: Vec<String> =
+                ids.into_iter().filter(|id| v.item(id).is_some_and(|i| i.updated_at <= at)).collect();
+            v.remove_many(&untouched).map_err(|e| e.to_string())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// What went wrong with an update, in words that say what to do next.
+fn update_error(e: &tauri_plugin_updater::Error, doing: &str) -> String {
+    use tauri_plugin_updater::Error as E;
+    match e {
+        E::ReleaseNotFound | E::Reqwest(_) | E::Network(_) => {
+            format!("Couldn't reach the update server to {doing}. Check your internet connection, then try again.")
+        }
+        E::Minisign(_) | E::SignatureUtf8(_) => {
+            "The update's signature didn't match Keyhold's, so it wasn't installed. Your current version is unchanged.".into()
+        }
+        other => format!("Couldn't {doing} ({other})."),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UpdateInfo {
     current: String,
     /// The newer version on offer, if any.
@@ -114,7 +208,7 @@ pub async fn check_update(app: AppHandle) -> CmdResult<UpdateInfo> {
         .map_err(|e| e.to_string())?
         .check()
         .await
-        .map_err(|e| format!("Couldn't check for updates: {e}"))?;
+        .map_err(|e| update_error(&e, "check for updates"))?;
     Ok(UpdateInfo {
         current,
         available: update.as_ref().map(|u| u.version.clone()),
@@ -128,35 +222,41 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
     if cfg!(debug_assertions) {
         return Err("Dev builds don't install updates.".into());
     }
-    // On Windows the installer exits Keyhold without returning here, so lock the vault and
-    // close Keyhold's browser right before that happens.
+    // On Windows the installer exits Keyhold without returning here, so lock right before
+    // that happens (vault, browser and clipboard).
     let handle = app.clone();
     let update = app
         .updater_builder()
-        .on_before_exit(move || {
-            handle.state::<AppState>().vault.lock().unwrap().take();
-            crate::agent_commands::close_browser(&handle);
-        })
+        .on_before_exit(move || crate::lock_now(&handle, &handle.state::<AppState>()))
         .build()
         .map_err(|e| e.to_string())?
         .check()
         .await
-        .map_err(|e| format!("Couldn't check for updates: {e}"))?
+        .map_err(|e| update_error(&e, "check for updates"))?
         .ok_or("Keyhold is already up to date.")?;
     // The plugin verifies the download against the public key in tauri.conf.json before
     // installing, so a tampered file is refused.
     update
         .download_and_install(|_, _| {}, || {})
         .await
-        .map_err(|e| format!("Couldn't install the update: {e}"))?;
+        .map_err(|e| update_error(&e, "install the update"))?;
     // macOS returns here: lock first so nothing decrypted outlives the restart.
-    app.state::<AppState>().vault.lock().unwrap().take();
-    crate::agent_commands::close_browser(&app);
+    crate::lock_now(&app, &app.state::<AppState>());
     app.restart();
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn update_errors_say_what_to_do() {
+        use tauri_plugin_updater::Error as E;
+        let offline = super::update_error(&E::ReleaseNotFound, "check for updates");
+        assert!(offline.starts_with("Couldn't reach the update server to check for updates."), "{offline}");
+        assert!(!offline.contains("JSON"));
+        let sig = super::update_error(&E::SignatureUtf8("x".into()), "install the update");
+        assert!(sig.contains("signature didn't match"), "{sig}");
+    }
+
     #[test]
     fn civil_date_matches_known_dates() {
         assert_eq!(super::civil_date(0), "1970-01-01");

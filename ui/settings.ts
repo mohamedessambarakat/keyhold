@@ -1,4 +1,4 @@
-import { Download, FileWarning, KeyRound, RefreshCw, Settings } from "lucide";
+import { Download, FileWarning, KeyRound, RefreshCw, Settings, Upload } from "lucide";
 import { api, errorText } from "./api";
 import { busy, button, h, icon, toast } from "./dom";
 
@@ -46,6 +46,75 @@ function changePasswordCard() {
     }
   });
   return form;
+}
+
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/** Import: the way in from another password manager. */
+function importCard(onItemsChanged: () => Promise<void>) {
+  const go = button({ label: "Import CSV…", icon: Upload });
+  const note = h("p", { class: "warning", role: "status" });
+  go.addEventListener("click", () =>
+    busy(go, async () => {
+      let result;
+      try {
+        result = await api.importCsv();
+      } catch (err) {
+        return toast(errorText(err), { tone: "error", ms: 8000 });
+      }
+      if (!result) return;
+      await onItemsChanged();
+      const { ids, existing, repeated, skipped, at, file } = result;
+      const extra = [
+        existing ? `${plural(existing, "was", "were")} already in Keyhold` : "",
+        repeated ? `${plural(repeated, "repeat", "repeats")} in the file left out` : "",
+        skipped ? `${plural(skipped, "row wasn't a login", "rows weren't logins")}` : "",
+      ].filter(Boolean).join(", ");
+      const message = ids.length
+        ? `Imported ${plural(ids.length, "login", "logins")}.${extra ? ` ${extra[0].toUpperCase()}${extra.slice(1)}.` : ""}`
+        : `Nothing new to import.${extra ? ` ${extra[0].toUpperCase()}${extra.slice(1)}.` : ""}`;
+      toast(message, {
+        ms: 10_000,
+        action: ids.length
+          ? {
+              label: "Undo",
+              run: async () => {
+                try {
+                  const removed = await api.undoImport(ids, at);
+                  await onItemsChanged();
+                  const kept = ids.length - removed;
+                  toast(
+                    `Removed ${plural(removed, "imported login", "imported logins")}.` +
+                      (kept ? ` Kept ${plural(kept, "one", "ones")} you edited since.` : ""),
+                  );
+                } catch (err) {
+                  toast(errorText(err), { tone: "error" });
+                }
+              },
+            }
+          : undefined,
+      });
+      note.textContent = `Delete ${file} now: it holds your passwords in plain text.`;
+      note.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }),
+  );
+  return h(
+    "section",
+    { class: "card card-pad settings-card", id: "import" },
+    h("div", { class: "settings-title" }, icon(Upload, 18), h("h2", {}, "Import")),
+    h(
+      "div",
+      { class: "export-option" },
+      h(
+        "div",
+        {},
+        h("strong", {}, "From another password manager"),
+        h("p", { class: "muted" }, "A CSV export from Bitwarden, 1Password, LastPass, Chrome, Edge or Firefox. Logins already in Keyhold are skipped."),
+      ),
+      go,
+    ),
+    note,
+  );
 }
 
 function exportCard() {
@@ -174,7 +243,7 @@ export function updatesCard(autoCheck = false) {
   );
 }
 
-export function renderSettings(pane: HTMLElement) {
+export function renderSettings(pane: HTMLElement, onItemsChanged: () => Promise<void>) {
   pane.replaceChildren(
     h(
       "article",
@@ -187,6 +256,7 @@ export function renderSettings(pane: HTMLElement) {
       ),
       updatesCard(true),
       changePasswordCard(),
+      importCard(onItemsChanged),
       exportCard(),
     ),
   );

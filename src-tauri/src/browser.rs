@@ -40,11 +40,30 @@ pub fn cdp_endpoint() -> String {
 /// rather than typing passwords into whatever answers there.
 pub struct Browser {
     profile_dir: PathBuf,
-    child: Mutex<Option<Child>>,
-    chrome_port: Arc<Mutex<Option<u16>>>,
+    chrome: Chrome,
     gateway: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// Two open_browser calls at once must not start two browsers.
     starting: tokio::sync::Mutex<()>,
+}
+
+/// The browser Keyhold started and its DevTools port, shared with the gateway.
+#[derive(Clone, Default)]
+struct Chrome {
+    port: Arc<Mutex<Option<u16>>>,
+    child: Arc<Mutex<Option<Child>>>,
+}
+
+impl Chrome {
+    /// Chrome's DevTools port, only while the browser Keyhold started is still running:
+    /// once it exits, any program could be listening on that port.
+    fn live_port(&self) -> Option<u16> {
+        let running = self.child.lock().unwrap().as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+        let mut port = self.port.lock().unwrap();
+        if !running {
+            *port = None;
+        }
+        *port
+    }
 }
 
 /// A tab showing a login's site, found before asking the user.
@@ -71,17 +90,23 @@ pub enum Filled {
 
 impl Browser {
     pub fn new(data_dir: &Path) -> Browser {
+        let profile_dir = data_dir.join("browser-profile");
+        // A session left behind by a crash (release builds abort on panic) goes at start.
+        let _ = wipe_profile(&profile_dir);
         Browser {
-            profile_dir: data_dir.join("browser-profile"),
-            child: Mutex::new(None),
-            chrome_port: Arc::new(Mutex::new(None)),
+            profile_dir,
+            chrome: Chrome::default(),
             gateway: Mutex::new(None),
             starting: tokio::sync::Mutex::new(()),
         }
     }
 
+    fn live_chrome_port(&self) -> Option<u16> {
+        self.chrome.live_port()
+    }
+
     fn chrome_base(&self) -> Option<String> {
-        self.chrome_port.lock().unwrap().map(|p| format!("http://127.0.0.1:{p}"))
+        self.live_chrome_port().map(|p| format!("http://127.0.0.1:{p}"))
     }
 
     async fn chrome_alive(&self) -> bool {
@@ -104,21 +129,31 @@ impl Browser {
         close_via_port_file(&port_file);
         self.close();
         let exe = find_browser().ok_or("Keyhold needs Google Chrome or Microsoft Edge for website logins. Install one of them.")?;
-        let _ = std::fs::remove_file(&port_file);
+        // Every start gets an empty profile, so no logged-in session survives a lock or a
+        // crash. A browser that just quit may still hold its files for a moment.
+        let mut wiped = wipe_profile(&self.profile_dir);
+        for _ in 0..20 {
+            if wiped.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            wiped = wipe_profile(&self.profile_dir);
+        }
+        wiped.map_err(|_| "Keyhold's previous browser is still closing. Try again in a moment.".to_string())?;
         let child = Command::new(&exe)
             .arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", self.profile_dir.display()))
             .args(["--no-first-run", "--no-default-browser-check", "about:blank"])
             .spawn()
             .map_err(|e| format!("Couldn't start {}: {e}", exe.display()))?;
-        *self.child.lock().unwrap() = Some(child);
+        *self.chrome.child.lock().unwrap() = Some(child);
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_millis(250)).await;
             let port = std::fs::read_to_string(&port_file)
                 .ok()
                 .and_then(|t| t.lines().next().and_then(|l| l.trim().parse::<u16>().ok()));
             if let Some(port) = port {
-                *self.chrome_port.lock().unwrap() = Some(port);
+                *self.chrome.port.lock().unwrap() = Some(port);
                 if self.chrome_alive().await {
                     return Ok(());
                 }
@@ -136,7 +171,7 @@ impl Browser {
             format!("Another program is using port {PORT}, so Keyhold can't open its browser safely. Close that program and try again.")
         })?;
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let app = gateway_router(self.chrome_port.clone());
+        let app = gateway_router(self.chrome.clone());
         tauri::async_runtime::spawn(async move {
             let _ = axum::serve(listener, app)
                 .with_graceful_shutdown(async {
@@ -151,19 +186,27 @@ impl Browser {
     /// Closes the browser Keyhold started (on lock, when agent access is turned off, and
     /// before an update restarts Keyhold), ending its logged-in sessions' exposure.
     pub fn close(&self) {
-        *self.chrome_port.lock().unwrap() = None;
+        *self.chrome.port.lock().unwrap() = None;
         close_via_port_file(&self.profile_dir.join("DevToolsActivePort"));
-        if let Some(mut c) = self.child.lock().unwrap().take() {
+        if let Some(mut c) = self.chrome.child.lock().unwrap().take() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+        // Chrome's helper processes can hold the cookie files a moment after the main one
+        // exits. Failing that, the next start (or Keyhold's next launch) wipes it for certain.
+        for _ in 0..10 {
+            if wipe_profile(&self.profile_dir).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
 
     /// The one tab showing `site`. Refuses when there are none or several, so Keyhold never
     /// guesses which page the user is approving.
     pub async fn find_login_tab(&self, site: &str) -> Result<LoginTab, String> {
-        let base = match (self.chrome_alive().await, self.chrome_base()) {
-            (true, Some(b)) => b,
+        let (base, port) = match (self.chrome_alive().await, self.live_chrome_port()) {
+            (true, Some(p)) => (format!("http://127.0.0.1:{p}"), p),
             _ => return Err("Keyhold's browser isn't open. Call open_browser first.".into()),
         };
         let targets: Vec<Value> = serde_json::from_value(get_json(&format!("{base}/json/list")).await?).map_err(|e| e.to_string())?;
@@ -174,7 +217,8 @@ impl Browser {
                 let url = t["url"].as_str()?;
                 let host = fillable_host(url)?;
                 let ws = t["webSocketDebuggerUrl"].as_str()?.to_string();
-                site_matches(&host, site).then(|| LoginTab { url: url.to_string(), ws })
+                // Keyhold types passwords into this socket: it must be a page of its own browser.
+                (own_page_socket(&ws, port) && site_matches(&host, site)).then(|| LoginTab { url: url.to_string(), ws })
             })
             .collect();
         match matching.len() {
@@ -239,12 +283,39 @@ fn close_via_port_file(port_file: &Path) {
     let Ok(text) = std::fs::read_to_string(port_file) else { return };
     let mut lines = text.lines();
     let (Some(port), Some(path)) = (lines.next(), lines.next()) else { return };
-    let url = format!("ws://127.0.0.1:{}{}", port.trim(), path.trim());
-    if let Ok((mut ws, _)) = tokio_tungstenite::tungstenite::connect(url) {
-        let _ = ws.send(Message::text(json!({"id": 1, "method": "Browser.close"}).to_string()));
-        let _ = ws.read();
+    // This runs while locking, so whatever holds the port gets a few seconds at most.
+    if let Ok(port) = port.trim().parse::<u16>() {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        if let Ok(stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let url = format!("ws://127.0.0.1:{port}{}", path.trim());
+            if let Ok((mut ws, _)) = tokio_tungstenite::tungstenite::client(url, stream) {
+                let _ = ws.send(Message::text(json!({"id": 1, "method": "Browser.close"}).to_string()));
+                let _ = ws.read();
+            }
+        }
     }
     let _ = std::fs::remove_file(port_file);
+}
+
+/// True for a DevTools page socket on Keyhold's own browser: ws://127.0.0.1:<port>/devtools/page/...
+fn own_page_socket(ws: &str, port: u16) -> bool {
+    let Ok(u) = url::Url::parse(ws) else { return false };
+    u.scheme() == "ws"
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.host_str() == Some("127.0.0.1")
+        && u.port() == Some(port)
+        && u.path().starts_with("/devtools/page/")
+}
+
+/// Deletes the browser profile: cookies, storage and the rest of any logged-in session.
+fn wipe_profile(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 async fn get_json(url: &str) -> Result<Value, String> {
@@ -254,9 +325,7 @@ async fn get_json(url: &str) -> Result<Value, String> {
 
 // ---------- gateway: the fixed port agents' browser tools attach to ----------
 
-type ChromePort = Arc<Mutex<Option<u16>>>;
-
-fn gateway_router(chrome: ChromePort) -> Router {
+fn gateway_router(chrome: Chrome) -> Router {
     Router::new()
         .route("/json", get(json_proxy))
         .route("/json/{*rest}", get(json_proxy))
@@ -276,8 +345,8 @@ async fn gateway_guard(req: Request, next: axum::middleware::Next) -> Response {
 }
 
 /// Relays Chrome's discovery endpoints, pointing every WebSocket address at the gateway.
-async fn json_proxy(State(chrome): State<ChromePort>, uri: Uri) -> Response {
-    let Some(port) = *chrome.lock().unwrap() else {
+async fn json_proxy(State(chrome): State<Chrome>, uri: Uri) -> Response {
+    let Some(port) = chrome.live_port() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "Keyhold's browser isn't open. Ask Keyhold to open_browser first.").into_response();
     };
     let url = format!("http://127.0.0.1:{port}{}", uri.path_and_query().map(|p| p.as_str()).unwrap_or("/json"));
@@ -292,8 +361,8 @@ async fn json_proxy(State(chrome): State<ChromePort>, uri: Uri) -> Response {
 }
 
 /// Pipes one DevTools WebSocket between the agent's browser tool and Chrome.
-async fn ws_proxy(State(chrome): State<ChromePort>, uri: Uri, _headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
-    let Some(port) = *chrome.lock().unwrap() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+async fn ws_proxy(State(chrome): State<Chrome>, uri: Uri, _headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+    let Some(port) = chrome.live_port() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
     let target = format!("ws://127.0.0.1:{port}{}", uri.path());
     ws.max_message_size(MAX_CDP_MESSAGE).max_frame_size(MAX_CDP_MESSAGE).on_upgrade(move |client| bridge(client, target))
 }
@@ -551,6 +620,107 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in that answers like Chrome's DevTools endpoint, with one sign-in tab.
+    async fn fake_devtools(ws_url: String) -> u16 {
+        let version = json!({"Browser": "Fake", "webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/browser/fake"});
+        let list = json!([{"type": "page", "url": "https://github.com/login", "webSocketDebuggerUrl": ws_url}]);
+        let app = Router::new()
+            .route("/json/version", get(move || async move { axum::Json(version) }))
+            .route("/json/list", get(move || async move { axum::Json(list) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        port
+    }
+
+    fn exited_child() -> Child {
+        let mut c = if cfg!(windows) { Command::new("cmd").args(["/C", "exit"]).spawn() } else { Command::new("true").spawn() }.unwrap();
+        c.wait().unwrap();
+        c
+    }
+
+    #[tokio::test]
+    async fn a_program_on_a_dead_browsers_port_is_not_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let browser = Browser::new(dir.path());
+        // Keyhold's Chrome has exited; another program now answers on its old port.
+        let port = fake_devtools("ws://127.0.0.1:9/devtools/page/x".into()).await;
+        *browser.chrome.port.lock().unwrap() = Some(port);
+        *browser.chrome.child.lock().unwrap() = Some(exited_child());
+        let err = browser.find_login_tab("github.com").await.err().expect("must refuse");
+        assert!(err.contains("isn't open"), "{err}");
+        assert!(browser.chrome.port.lock().unwrap().is_none(), "the stale port is forgotten");
+    }
+
+    #[tokio::test]
+    async fn the_gateway_refuses_a_dead_browsers_port() {
+        use tower::ServiceExt;
+        let port = fake_devtools("ws://127.0.0.1:9/devtools/page/x".into()).await;
+        let chrome = Chrome::default();
+        *chrome.port.lock().unwrap() = Some(port);
+        *chrome.child.lock().unwrap() = Some(exited_child());
+        let req = axum::http::Request::get("/json/list")
+            .header("host", format!("127.0.0.1:{PORT}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = gateway_router(chrome).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn only_page_sockets_on_keyholds_own_browser_are_accepted() {
+        assert!(own_page_socket("ws://127.0.0.1:5000/devtools/page/ABC", 5000));
+        assert!(!own_page_socket("ws://127.0.0.1:5001/devtools/page/ABC", 5000));
+        assert!(!own_page_socket("ws://evil.example:5000/devtools/page/ABC", 5000));
+        assert!(!own_page_socket("ws://127.0.0.1:5000/devtools/browser/ABC", 5000));
+        assert!(!own_page_socket("ws://127.0.0.1:5000@evil.example/devtools/page/ABC", 5000));
+    }
+
+    #[test]
+    fn closing_never_hangs_on_a_silent_port() {
+        // Something holds the old port, accepts connections and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for s in listener.incoming() {
+                held.push(s);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let port_file = dir.path().join("DevToolsActivePort");
+        std::fs::write(&port_file, format!("{port}\n/devtools/browser/x\n")).unwrap();
+        let start = std::time::Instant::now();
+        close_via_port_file(&port_file);
+        assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+        assert!(!port_file.exists());
+    }
+
+    #[test]
+    fn a_profile_left_by_a_crash_is_wiped_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let cookies = dir.path().join("browser-profile/Default/Network/Cookies");
+        std::fs::create_dir_all(cookies.parent().unwrap()).unwrap();
+        std::fs::write(&cookies, "session=abc").unwrap();
+        let _browser = Browser::new(dir.path());
+        assert!(!dir.path().join("browser-profile").exists());
+    }
+
+    #[test]
+    fn closing_wipes_the_logged_in_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let cookies = dir.path().join("browser-profile/Default/Network/Cookies");
+        std::fs::create_dir_all(cookies.parent().unwrap()).unwrap();
+        std::fs::write(&cookies, "session=abc").unwrap();
+        let browser = Browser::new(dir.path());
+        std::fs::create_dir_all(cookies.parent().unwrap()).unwrap();
+        std::fs::write(&cookies, "session=abc").unwrap();
+        browser.close();
+        assert!(!dir.path().join("browser-profile").exists());
+        // No profile at all is fine too.
+        assert!(wipe_profile(&dir.path().join("browser-profile")).is_ok());
+    }
 
     #[test]
     fn site_matching_follows_domain_ownership() {

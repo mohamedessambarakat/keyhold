@@ -93,11 +93,22 @@ export function toast(message: string, o: ToastOpts = {}): void {
       h("button", { type: "button", class: "toast-action", onclick: () => { run(); close(); } }, label),
     );
   }
+  // The same message again replaces the old toast rather than stacking a copy.
+  for (const t of host.querySelectorAll(".toast:not(.is-leaving)")) {
+    if (t.firstElementChild?.textContent === message) t.remove();
+  }
   // Newest wins: keep at most two on screen so they never bury the content.
   const live = [...host.querySelectorAll(".toast:not(.is-leaving)")];
   live.slice(0, Math.max(0, live.length - 1)).forEach((t) => t.remove());
   host.append(el);
   setTimeout(close, o.ms ?? 4000);
+}
+
+/** Takes away a toast showing this message, if one is up. */
+export function dismissToast(message: string): void {
+  for (const t of document.querySelectorAll("#toasts .toast")) {
+    if (t.firstElementChild?.textContent === message) t.remove();
+  }
 }
 
 export function clearToasts(): void {

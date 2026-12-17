@@ -25,6 +25,6 @@ Dark only, calm and dense. One accent.
 
 ## Behaviour
 - Value moment: the first live 2FA code after saving a login.
-- Delete has an Undo toast, not a confirm dialog. At most two toasts on screen.
+- Delete has an Undo toast, not a confirm dialog. At most two toasts on screen, at the bottom right of the content pane (clear of the sidebar); the same message again replaces the old one. Screens keep room at the bottom to scroll their last buttons clear of toasts.
 - Agent requests waiting for approval come first on the Agent access screen, with a badge in the sidebar and a taskbar flash.
 - Forms keep no draft between sessions on purpose: drafts would put secrets on disk unencrypted.

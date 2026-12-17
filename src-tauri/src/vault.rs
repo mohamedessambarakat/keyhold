@@ -162,24 +162,31 @@ impl Vault {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        // Claim the path atomically so two creates can never both succeed.
-        match fs::OpenOptions::new().write(true).create_new(true).open(path) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(Error::AlreadyExists),
-            Err(e) => return Err(e.into()),
+        // An empty file is what an older Keyhold left when it was stopped mid-create.
+        if fs::metadata(path).is_ok_and(|m| m.len() == 0) {
+            fs::remove_file(path)?;
         }
-        let result = (|| {
-            let mut salt = [0u8; 16];
-            random(&mut salt);
-            let key = derive_key(password, &salt, kdf)?;
-            let vault = Vault { path: path.to_path_buf(), kdf, salt, key, contents: Contents::default() };
-            vault.save()?;
-            Ok(vault)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(path);
+        if exists(path) {
+            return Err(Error::AlreadyExists);
         }
-        result
+        let mut salt = [0u8; 16];
+        random(&mut salt);
+        let key = derive_key(password, &salt, kdf)?;
+        let vault = Vault { path: path.to_path_buf(), kdf, salt, key, contents: Contents::default() };
+        // The finished file is written aside, then linked into place in one step that fails
+        // if a vault appeared meanwhile: the path never holds a half-made vault, and two
+        // creates can never both succeed.
+        // A name of its own, so two creates at once can't link each other's file.
+        let tmp = path.with_extension(format!("keyhold.new-{}", uuid::Uuid::new_v4()));
+        let linked = write_atomic(&tmp, &vault.encrypted_bytes()?).and_then(|()| {
+            fs::hard_link(&tmp, path).map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => Error::AlreadyExists,
+                _ => e.into(),
+            })
+        });
+        let _ = fs::remove_file(&tmp);
+        linked?;
+        Ok(vault)
     }
 
     pub fn open(path: &Path, password: &str) -> Result<Vault, Error> {
@@ -247,6 +254,37 @@ impl Vault {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Adds many items with one save (an import). All or nothing: on a failed save memory
+    /// is rolled back.
+    pub fn add_many(&mut self, items: Vec<Item>) -> Result<(), Error> {
+        let before = self.contents.items.len();
+        self.contents.items.extend(items);
+        if let Err(e) = self.save() {
+            self.contents.items.truncate(before);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Removes these items and any agent access to them with one save (undoing an import).
+    /// Returns how many were removed.
+    pub fn remove_many(&mut self, ids: &[String]) -> Result<usize, Error> {
+        let items_before = self.contents.items.clone();
+        let grants_before = self.contents.grants.clone();
+        self.contents.items.retain(|i| !ids.contains(&i.id));
+        self.contents.grants.retain(|g| !ids.contains(&g.item_id));
+        let removed = items_before.len() - self.contents.items.len();
+        if removed == 0 {
+            return Ok(0);
+        }
+        if let Err(e) = self.save() {
+            self.contents.items = items_before;
+            self.contents.grants = grants_before;
+            return Err(e);
+        }
+        Ok(removed)
     }
 
     /// Removes the item and any agent access to it, then saves; returns the item so the
@@ -479,6 +517,11 @@ impl Vault {
     }
 }
 
+/// Whether a vault file is there. An empty file doesn't count: it's an abandoned create.
+pub fn exists(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.len() > 0)
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -601,6 +644,40 @@ mod tests {
     }
 
     #[test]
+    fn add_many_and_remove_many_save_once_and_survive_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut vault) = new_vault(&dir);
+        vault.upsert(login("keep")).unwrap();
+        vault.add_many(vec![login("x"), login("y")]).unwrap();
+        drop(vault);
+        let mut vault = Vault::open(&path, PW).unwrap();
+        assert_eq!(vault.items().len(), 3);
+        assert_eq!(vault.remove_many(&["x".into(), "y".into(), "gone".into()]).unwrap(), 2);
+        drop(vault);
+        let vault = Vault::open(&path, PW).unwrap();
+        assert_eq!(vault.items().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["keep"]);
+    }
+
+    #[test]
+    fn export_csv_imports_back_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut vault) = new_vault(&dir);
+        let mut tricky = login("t");
+        tricky.title = "Quote \"and\", comma".into();
+        tricky.notes = "two\nlines".into();
+        tricky.totp = "JBSWY3DPEHPK3PXP".into();
+        vault.add_many(vec![login("a"), tricky]).unwrap();
+        let back = crate::import::logins_from_csv(&vault.export_csv()).unwrap();
+        assert_eq!(back.skipped, 0);
+        for (orig, got) in vault.items().iter().zip(&back.items) {
+            assert_eq!(
+                (&orig.title, &orig.username, &orig.password, &orig.url, &orig.totp, &orig.notes),
+                (&got.title, &got.username, &got.password, &got.url, &got.totp, &got.notes)
+            );
+        }
+    }
+
+    #[test]
     fn file_on_disk_does_not_contain_plaintext() {
         let dir = tempfile::tempdir().unwrap();
         let (path, mut vault) = new_vault(&dir);
@@ -646,6 +723,19 @@ mod tests {
         let path = dir.path().join("vault.keyhold");
         assert_eq!(Vault::create_with_kdf(&path, "short", TEST_KDF).err(), Some(Error::PasswordTooShort));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_empty_file_from_an_interrupted_create_does_not_block_a_new_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.keyhold");
+        fs::write(&path, b"").unwrap();
+        assert!(!exists(&path));
+        Vault::create_with_kdf(&path, PW, TEST_KDF).unwrap();
+        assert!(exists(&path));
+        assert!(Vault::open(&path, PW).is_ok());
+        // Nothing is left beside it.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

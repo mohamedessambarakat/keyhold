@@ -2,7 +2,9 @@ mod agent;
 mod agent_commands;
 mod browser;
 mod connect;
+mod generator;
 mod idle;
+mod import;
 mod settings_commands;
 mod totp;
 mod vault;
@@ -92,10 +94,14 @@ struct SaveResult {
 }
 
 /// Where the vault and settings live. Dev builds get their own folder, so running or
-/// testing a dev build can never touch the installed app's vault.
+/// testing a dev build can never touch the installed app's vault. Dev builds also accept
+/// `KEYHOLD_DATA_DIR`, so end-to-end tests run on a throwaway vault.
 pub(crate) fn data_dir(app: &AppHandle) -> tauri::Result<PathBuf> {
     let dir = app.path().app_data_dir()?;
     if cfg!(debug_assertions) {
+        if let Some(custom) = std::env::var_os("KEYHOLD_DATA_DIR").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(custom));
+        }
         let name = format!("{}.dev", dir.file_name().and_then(|n| n.to_str()).unwrap_or("keyhold"));
         Ok(dir.with_file_name(name))
     } else {
@@ -110,7 +116,7 @@ pub(crate) fn now_secs() -> u64 {
 #[tauri::command]
 fn status(state: State<AppState>) -> Status {
     Status {
-        exists: state.path.exists(),
+        exists: vault::exists(&state.path),
         unlocked: state.vault.lock().unwrap().is_some(),
         path: state.path.display().to_string(),
     }
@@ -145,12 +151,17 @@ async fn unlock(password: String, state: State<'_, AppState>) -> CmdResult<()> {
     Ok(())
 }
 
+/// Closing Keyhold's browser can take a moment, so this stays off the UI thread.
 #[tauri::command]
-fn lock(app: AppHandle, state: State<AppState>) {
-    lock_now(&app, &state);
+async fn lock(app: AppHandle) -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(move || lock_now(&app, &app.state::<AppState>()))
+        .await
+        .map_err(|e| e.to_string())
 }
 
-fn lock_now(app: &AppHandle, state: &AppState) {
+/// Locks the vault and ends everything that depends on it: Keyhold's browser and anything
+/// Keyhold put on the clipboard. Also used before Keyhold quits or restarts for an update.
+pub(crate) fn lock_now(app: &AppHandle, state: &AppState) {
     state.vault.lock().unwrap().take();
     // Logged-in sessions in Keyhold's browser shouldn't outlive the unlocked vault.
     agent_commands::close_browser(app);
@@ -183,7 +194,7 @@ fn get_item(id: String, state: State<AppState>) -> CmdResult<Item> {
 }
 
 /// The one gate every item passes before it is written, whichever command it came from.
-fn validated(mut item: Item) -> CmdResult<Item> {
+pub(crate) fn validated(mut item: Item) -> CmdResult<Item> {
     item.title = item.title.trim().into();
     item.username = item.username.trim().into();
     item.url = item.url.trim().into();
@@ -267,6 +278,12 @@ async fn save_item(input: ItemInput, app: AppHandle) -> CmdResult<SaveResult> {
         None => false,
     };
     Ok(SaveResult { id, shared_as, agent_access_turned_on })
+}
+
+/// A new random password for the login form. Memory only until the user saves it.
+#[tauri::command]
+fn generate_password(length: usize, symbols: bool) -> CmdResult<String> {
+    generator::generate(length, symbols).map(|p| p.to_string())
 }
 
 /// What Keyhold makes of a secret as it's typed, for the login form's agent switch.
@@ -374,9 +391,21 @@ fn activity(state: State<AppState>) {
 }
 
 fn spawn_auto_lock(app: AppHandle) {
+    const TICK: Duration = Duration::from_secs(2);
+    let mut last_tick = SystemTime::now();
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(5));
+        std::thread::sleep(TICK);
         let state = app.state::<AppState>();
+        // Coming back from sleep locks at once: neither idle clock reliably counts the time
+        // asleep (macOS's doesn't), so a laptop closed after 4 idle minutes would otherwise
+        // wake up unlocked.
+        let now = SystemTime::now();
+        let woke = idle::slept(now.duration_since(last_tick).ok(), TICK);
+        last_tick = now;
+        if woke && state.vault.lock().unwrap().is_some() {
+            lock_now(&app, &state);
+            continue;
+        }
         // Whole-computer idle time when the OS offers it, so working in other apps (say, next
         // to an agent) keeps the vault open and walking away locks it. Keyhold's own window
         // activity is the fallback.
@@ -446,6 +475,7 @@ pub fn run() {
             copy_field,
             activity,
             detect_service,
+            generate_password,
             item_sharing,
             agent_commands::agent_status,
             agent_commands::agent_set_enabled,
@@ -462,6 +492,8 @@ pub fn run() {
             settings_commands::change_master_password,
             settings_commands::export_backup,
             settings_commands::export_csv,
+            settings_commands::import_csv,
+            settings_commands::undo_import,
             settings_commands::check_update,
             settings_commands::install_update,
             agent_commands::agent_preset,
@@ -471,9 +503,13 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
-            // Keyhold's browser and its logged-in sessions never outlive Keyhold.
-            if let tauri::RunEvent::Exit = event {
-                agent_commands::close_browser(app);
+            // Keyhold's browser, its logged-in sessions and copied secrets never outlive Keyhold.
+            // This runs on ExitRequested: by Exit the clipboard plugin has already let go of
+            // the clipboard, and touching it then panics.
+            match event {
+                tauri::RunEvent::ExitRequested { .. } => lock_now(app, &app.state::<AppState>()),
+                tauri::RunEvent::Exit => agent_commands::close_browser(app),
+                _ => {}
             }
         });
 }

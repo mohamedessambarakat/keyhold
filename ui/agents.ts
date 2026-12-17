@@ -196,6 +196,8 @@ function accessForm(ctx: Ctx, init: { requestId: string | null; host: string; na
         login.value = ids[0];
         checkMatch();
       }
+    }).catch(() => {
+      // Nothing preselected; the user picks the login by hand.
     });
     // The agent asked for one service: approving must not quietly grant a different one.
     service.disabled = true;
@@ -496,6 +498,8 @@ export async function renderAgentScreen(ctx: Ctx) {
         ),
       ),
     );
+  }).catch((err) => {
+    agentRows.replaceChildren(h("div", { class: "row form-error", role: "alert" }, `Couldn't look for agents: ${errorText(err)}`));
   });
 
   // What agents can use

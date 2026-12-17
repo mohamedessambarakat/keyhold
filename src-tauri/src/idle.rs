@@ -48,13 +48,35 @@ pub fn system_idle() -> Option<Duration> {
     None
 }
 
+/// A gap this much longer than the auto-lock loop's tick means the computer was asleep:
+/// the loop can't run then, but the wall clock keeps going.
+const SLEEP_GAP: Duration = Duration::from_secs(20);
+
+/// Whether the computer slept between two ticks of a loop that wakes every `tick`, given
+/// how much wall-clock time passed (`None` when the clock went backwards).
+pub fn slept(wall_elapsed: Option<Duration>, tick: Duration) -> bool {
+    wall_elapsed.is_some_and(|e| e > tick + SLEEP_GAP)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     #[cfg(any(windows, target_os = "macos"))]
     fn system_idle_time_is_available() {
-        let idle = super::system_idle().expect("the OS reports input idle time");
+        let idle = system_idle().expect("the OS reports input idle time");
         // Sanity bound: less than a year.
         assert!(idle.as_secs() < 365 * 24 * 3600);
+    }
+
+    #[test]
+    fn a_long_wall_clock_gap_counts_as_sleep() {
+        let tick = Duration::from_secs(2);
+        assert!(!slept(Some(Duration::from_secs(2)), tick));
+        assert!(!slept(Some(Duration::from_secs(15)), tick), "a busy machine running late isn't asleep");
+        assert!(slept(Some(Duration::from_secs(60)), tick));
+        assert!(slept(Some(Duration::from_secs(8 * 3600)), tick));
+        assert!(!slept(None, tick), "the clock set back isn't sleep");
     }
 }

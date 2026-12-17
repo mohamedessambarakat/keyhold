@@ -122,6 +122,17 @@ pub struct Forwarded {
     pub body: Vec<u8>,
 }
 
+/// The website login the user just approved, exactly as it was when they were asked: the
+/// same access, login and site, still shared and not paused. A name is not enough: while
+/// the prompt waited, the name could have come to mean a different secret.
+fn still_approved<'a>(vault: &'a Vault, grant_id: &str, site: &str, item_id: &str) -> Result<&'a Grant, String> {
+    vault
+        .grants()
+        .iter()
+        .find(|g| g.id == grant_id && g.auth == Auth::Website && g.host == site && g.item_id == item_id && !g.paused)
+        .ok_or_else(|| "This login was changed or removed while waiting for approval, so Keyhold didn't fill it. Call log_in again.".into())
+}
+
 impl AgentCore {
     pub fn new(
         vault: Arc<Mutex<Option<Vault>>>,
@@ -154,8 +165,19 @@ impl AgentCore {
         }
     }
 
+    /// Logged-in sessions live in the browser, so it only runs while the vault is unlocked.
     pub async fn open_browser(&self) -> Result<String, String> {
+        let unlocked = || self.vault.lock().unwrap().is_some();
+        if !unlocked() {
+            return Err(LOCKED_MSG.into());
+        }
         self.browser.ensure_running().await?;
+        // Keyhold may have locked while the browser was starting; lock closes it, so make
+        // sure a browser started meanwhile doesn't stay up.
+        if !unlocked() {
+            self.close_browser();
+            return Err(LOCKED_MSG.into());
+        }
         Ok(format!(
             "Keyhold's browser is open. Drive it with your browser tool (the keyhold-browser MCP server, attached at {}). \
 Go to the site's sign-in page, then call log_in with the login's name. Never type passwords yourself.",
@@ -186,7 +208,7 @@ Go to the site's sign-in page, then call log_in with the login's name. Never typ
     }
 
     async fn log_in_inner(&self, name: &str, agent: &str, entry: &mut Activity) -> Result<String, String> {
-        let (site, login_title) = {
+        let (site, login_title, grant_id, item_id) = {
             let guard = self.vault.lock().unwrap();
             let vault = guard.as_ref().ok_or(LOCKED_MSG)?;
             let grant = vault
@@ -199,7 +221,7 @@ Go to the site's sign-in page, then call log_in with the login's name. Never typ
                 return Err(format!("\"{name}\" is paused. Ask the user to review it in Keyhold."));
             }
             let title = vault.item(&grant.item_id).map(|i| i.title.clone()).ok_or("The login behind this was deleted.")?;
-            (grant.host.clone(), title)
+            (grant.host.clone(), title, grant.id.clone(), grant.item_id.clone())
         };
         entry.host = site.clone();
         let tab = self.browser.find_login_tab(&site).await?;
@@ -210,16 +232,17 @@ Go to the site's sign-in page, then call log_in with the login's name. Never typ
         let (tx, rx) = tokio::sync::oneshot::channel();
         let id = uuid::Uuid::new_v4().to_string();
         {
-            // One waiting prompt per login, so an agent can't bury the user in them.
-            let fills = self.fills.lock().unwrap();
+            // One waiting prompt per site, so an agent can't bury the user in them. Checked and
+            // added under one lock, so two calls at once can't both get through.
+            let mut fills = self.fills.lock().unwrap();
             if fills.iter().any(|(r, _)| r.site == site) {
                 return Err(format!("A login to {site} is already waiting for the user's approval."));
             }
+            fills.push((
+                FillRequest { id: id.clone(), login: login_title, site: site.clone(), url: tab.url.clone(), agent: agent.into(), created_at: crate::now_secs() },
+                Some(tx),
+            ));
         }
-        self.fills.lock().unwrap().push((
-            FillRequest { id: id.clone(), login: login_title, site: site.clone(), url: tab.url.clone(), agent: agent.into(), created_at: crate::now_secs() },
-            Some(tx),
-        ));
         (self.on_change)(Change::NewRequest);
         let answer = tokio::time::timeout(Duration::from_secs(120), rx).await;
         self.fills.lock().unwrap().retain(|(r, _)| r.id != id);
@@ -233,7 +256,7 @@ Go to the site's sign-in page, then call log_in with the login's name. Never typ
         let creds = {
             let guard = self.vault.lock().unwrap();
             let vault = guard.as_ref().ok_or(LOCKED_MSG)?;
-            let grant = vault.grant_by_name(name).ok_or("This login was removed meanwhile.")?;
+            let grant = still_approved(vault, &grant_id, &site, &item_id)?;
             let item = vault.item(&grant.item_id).ok_or("The login behind this was deleted.")?;
             let totp_code = if item.totp.is_empty() {
                 None
@@ -1524,6 +1547,40 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::LOCKED);
         assert_eq!(body_text(resp).await, LOCKED_MSG);
         let r = mcp(&core, json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_secrets","arguments":{}}})).await;
+        assert_eq!(r["result"]["isError"], true);
+        assert_eq!(r["result"]["content"][0]["text"], LOCKED_MSG);
+    }
+
+    #[test]
+    fn an_approved_login_must_still_be_the_one_the_user_saw() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::create_for_tests(&dir.path().join("v.keyhold"));
+        for id in ["web", "api"] {
+            let mut item = Item::default();
+            item.id = id.into();
+            item.title = id.into();
+            item.password = SECRET.into();
+            vault.upsert(item).unwrap();
+        }
+        let mut web = new_grant("github", "web", "github.com", Auth::Website).unwrap();
+        web.id = "g-web".into();
+        vault.add_grant(web).unwrap();
+        assert!(still_approved(&vault, "g-web", "github.com", "web").is_ok());
+        // While the prompt waited, "github" came to name an API key for the same site.
+        vault.remove_grant("g-web").unwrap();
+        let mut api = new_grant("github", "api", "github.com", Auth::Bearer).unwrap();
+        api.id = "g-api".into();
+        vault.add_grant(api).unwrap();
+        assert!(still_approved(&vault, "g-web", "github.com", "web").is_err());
+        assert!(still_approved(&vault, "g-api", "github.com", "api").is_err(), "an API key is never typed into a page");
+    }
+
+    #[tokio::test]
+    async fn open_browser_is_refused_while_locked() {
+        let (core, d) = core_with(Auth::Website, false, None);
+        // A profile left by an earlier session must not be reopened while locked.
+        std::fs::create_dir_all(d.path().join("browser-profile/Default")).unwrap();
+        let r = mcp(&core, json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"open_browser","arguments":{}}})).await;
         assert_eq!(r["result"]["isError"], true);
         assert_eq!(r["result"]["content"][0]["text"], LOCKED_MSG);
     }
