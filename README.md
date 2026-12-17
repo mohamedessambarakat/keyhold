@@ -50,7 +50,7 @@ The gear next to **Lock** opens Settings:
 - One encrypted file: `vault.keyhold` in the app data folder (Windows: `%APPDATA%\com.essam.keyhold`, macOS: `~/Library/Application Support/com.essam.keyhold`).
 - The master password goes through Argon2id (64 MiB, 3 passes) to make the key. The vault is encrypted with XChaCha20-Poly1305. The file header (key settings and salt) is authenticated, so tampering makes the file refuse to open.
 - The master password can't be recovered. Losing it means losing the vault.
-- Locks after 5 minutes away from the computer (no keyboard or mouse anywhere), or with Ctrl+L. Agent requests never keep it unlocked. Copied passwords and codes leave the clipboard after 30 seconds and stay out of clipboard history.
+- Locks after 5 minutes away from the computer (no keyboard or mouse anywhere), as soon as the computer wakes from sleep, or with Ctrl+L. Agent requests never keep it unlocked. Copied passwords and codes leave the clipboard after 30 seconds and stay out of clipboard history.
 - Back up `vault.keyhold` by copying it. The copy is useless without the master password.
 
 ## Agent access

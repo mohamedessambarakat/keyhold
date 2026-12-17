@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | Create vault | Lock screen | First launch |
 | Unlock | Lock screen | Launch, or after locking |
-| Lock | Sidebar footer | Lock button, Ctrl+L, or 5 minutes idle |
+| Lock | Sidebar footer | Lock button, Ctrl+L, 5 minutes idle, or waking from sleep |
 | Login list and search | Sidebar | Always visible; Ctrl+F or `/` to search, arrow keys to move |
 | Login details | Right pane | Click a login |
 | One-time code (2FA) | Login details | Shown live when the login has a 2FA setup key |

@@ -391,9 +391,21 @@ fn activity(state: State<AppState>) {
 }
 
 fn spawn_auto_lock(app: AppHandle) {
+    const TICK: Duration = Duration::from_secs(2);
+    let mut last_tick = SystemTime::now();
     std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(5));
+        std::thread::sleep(TICK);
         let state = app.state::<AppState>();
+        // Coming back from sleep locks at once: neither idle clock reliably counts the time
+        // asleep (macOS's doesn't), so a laptop closed after 4 idle minutes would otherwise
+        // wake up unlocked.
+        let now = SystemTime::now();
+        let woke = idle::slept(now.duration_since(last_tick).ok(), TICK);
+        last_tick = now;
+        if woke && state.vault.lock().unwrap().is_some() {
+            lock_now(&app, &state);
+            continue;
+        }
         // Whole-computer idle time when the OS offers it, so working in other apps (say, next
         // to an agent) keeps the vault open and walking away locks it. Keyhold's own window
         // activity is the fallback.
