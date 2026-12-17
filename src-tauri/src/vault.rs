@@ -176,7 +176,8 @@ impl Vault {
         // The finished file is written aside, then linked into place in one step that fails
         // if a vault appeared meanwhile: the path never holds a half-made vault, and two
         // creates can never both succeed.
-        let tmp = path.with_extension("keyhold.new");
+        // A name of its own, so two creates at once can't link each other's file.
+        let tmp = path.with_extension(format!("keyhold.new-{}", uuid::Uuid::new_v4()));
         let linked = write_atomic(&tmp, &vault.encrypted_bytes()?).and_then(|()| {
             fs::hard_link(&tmp, path).map_err(|e| match e.kind() {
                 std::io::ErrorKind::AlreadyExists => Error::AlreadyExists,

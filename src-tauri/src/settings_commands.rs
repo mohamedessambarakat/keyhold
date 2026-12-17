@@ -101,8 +101,12 @@ pub async fn export_csv(password: String, app: AppHandle) -> CmdResult<Option<St
 pub struct ImportResult {
     /// Ids of the new logins, so the import can be undone.
     ids: Vec<String>,
-    /// Already in Keyhold (same site, username and password), or twice in the file.
-    duplicates: usize,
+    /// Already in Keyhold (same site, username and password).
+    existing: usize,
+    /// The same login more than once in the file; imported once.
+    repeated: usize,
+    /// When the import was saved, so Undo can leave logins edited since then alone.
+    at: u64,
     /// Rows that aren't logins or have nothing to save.
     skipped: usize,
     file: String,
@@ -130,18 +134,21 @@ pub async fn import_csv(app: AppHandle) -> CmdResult<Option<ImportResult>> {
         let parsed = crate::import::logins_from_csv(text)?;
         let state = app.state::<AppState>();
         let mut skipped = parsed.skipped;
-        let mut duplicates = 0;
+        let (mut existing, mut repeated) = (0, 0);
+        let at = crate::now_secs();
         let ids = state.with_vault(|v| {
             let mut fresh: Vec<crate::vault::Item> = Vec::new();
             for item in parsed.items {
-                let Ok(item) = crate::validated(item) else {
+                let Ok(mut item) = crate::validated(item) else {
                     skipped += 1;
                     continue;
                 };
-                let seen = v.items().iter().chain(fresh.iter()).any(|i| crate::import::same_login(i, &item));
-                if seen {
-                    duplicates += 1;
+                if v.items().iter().any(|i| crate::import::same_login(i, &item)) {
+                    existing += 1;
+                } else if fresh.iter().any(|i| crate::import::same_login(i, &item)) {
+                    repeated += 1;
                 } else {
+                    item.updated_at = at;
                     fresh.push(item);
                 }
             }
@@ -149,17 +156,21 @@ pub async fn import_csv(app: AppHandle) -> CmdResult<Option<ImportResult>> {
             v.add_many(fresh).map_err(|e| e.to_string())?;
             Ok(ids)
         })?;
-        Ok(Some(ImportResult { ids, duplicates, skipped, file: path.display().to_string() }))
+        Ok(Some(ImportResult { ids, existing, repeated, at, skipped, file: path.display().to_string() }))
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// Undoes an import: removes the logins it added.
+/// Undoes an import: removes the logins it added, except any edited since.
 #[tauri::command]
-pub async fn undo_import(ids: Vec<String>, app: AppHandle) -> CmdResult<usize> {
+pub async fn undo_import(ids: Vec<String>, at: u64, app: AppHandle) -> CmdResult<usize> {
     tauri::async_runtime::spawn_blocking(move || {
-        app.state::<AppState>().with_vault(|v| v.remove_many(&ids).map_err(|e| e.to_string()))
+        app.state::<AppState>().with_vault(|v| {
+            let untouched: Vec<String> =
+                ids.into_iter().filter(|id| v.item(id).is_some_and(|i| i.updated_at <= at)).collect();
+            v.remove_many(&untouched).map_err(|e| e.to_string())
+        })
     })
     .await
     .map_err(|e| e.to_string())?

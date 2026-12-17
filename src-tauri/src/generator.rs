@@ -27,9 +27,10 @@ pub fn generate(length: usize, symbols: bool) -> Result<Zeroizing<String>, Strin
     // Redrawing until every class shows up keeps each character uniformly random, which
     // forcing one character per class at fixed spots would not.
     loop {
-        let password = Zeroizing::new(
-            (0..length).map(|_| alphabet[uniform(alphabet.len())] as char).collect::<String>(),
-        );
+        let mut password = Zeroizing::new(String::with_capacity(length));
+        for _ in 0..length {
+            password.push(alphabet[uniform(alphabet.len())?] as char);
+        }
         if classes.iter().all(|c| password.bytes().any(|b| c.contains(&b))) {
             return Ok(password);
         }
@@ -37,13 +38,13 @@ pub fn generate(length: usize, symbols: bool) -> Result<Zeroizing<String>, Strin
 }
 
 /// A uniform index below `n` (n <= 256), by rejection sampling so no value is favoured.
-fn uniform(n: usize) -> usize {
+fn uniform(n: usize) -> Result<usize, String> {
     let limit = 256 - (256 % n);
     loop {
         let mut b = [0u8; 1];
-        getrandom::fill(&mut b).expect("the OS random number generator is unavailable");
+        getrandom::fill(&mut b).map_err(|_| "This computer's random number generator isn't available, so Keyhold can't make a password.".to_string())?;
         if (b[0] as usize) < limit {
-            return b[0] as usize % n;
+            return Ok(b[0] as usize % n);
         }
     }
 }
@@ -88,7 +89,7 @@ mod tests {
         let alphabet = [LOWER, UPPER, DIGITS, SYMBOLS].concat();
         let mut counts = [0u32; 256];
         for _ in 0..20_000 {
-            counts[alphabet[uniform(alphabet.len())] as usize] += 1;
+            counts[alphabet[uniform(alphabet.len()).unwrap()] as usize] += 1;
         }
         for &c in &alphabet {
             let n = counts[c as usize];

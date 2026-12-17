@@ -360,6 +360,8 @@ select:focus-visible { outline: none; border-color: var(--accent); }
   font-size: 13px;
 }
 .draft-note > span { flex: 1; min-width: 12em; color: var(--text); }
+/* The buttons wrap as one group, aligned right, never one under the other. */
+.draft-actions { display: flex; gap: 8px; margin-left: auto; }
 .gen-options { display: flex; align-items: center; gap: 16px; font-size: 13px; color: var(--muted); }
 .gen-options[hidden] { display: none; }
 .gen-option { display: flex; align-items: center; gap: 8px; cursor: pointer; }

@@ -18,7 +18,7 @@ import {
 } from "lucide";
 import { api, errorText, type CopyField, type Detection, type Item, type ItemSummary } from "./api";
 import { loadStatus, pendingCount, renderAgentScreen, renderFillPrompts } from "./agents";
-import { busy, button, clearToasts, h, icon, toast } from "./dom";
+import { busy, button, clearToasts, dismissToast, h, icon, toast } from "./dom";
 import { renderSettings } from "./settings";
 
 const root = document.getElementById("app")!;
@@ -222,14 +222,15 @@ async function showApp() {
   else renderEmpty();
 }
 
-function setView(v: "items" | "agent" | "settings") {
+const NEW_DRAFT_KEPT = "Kept your new login as a draft. Press + to finish it.";
+const EDIT_DRAFT_KEPT = "Kept your unsaved changes. Open the login to finish them.";
+
+/** `showing` is the login about to be shown, if any: going back to the login being edited
+ * needs no toast, since its unsaved-changes bar is right there. */
+function setView(v: "items" | "agent" | "settings", showing?: string) {
   // Every screen change goes through here, so this is where leaving the form is noticed.
-  if (openForm?.dirty()) {
-    toast(
-      openForm.key === NEW
-        ? "Kept your new login as a draft. Press + to finish it."
-        : "Kept your unsaved changes. Open the login to finish them.",
-    );
+  if (openForm?.dirty() && openForm.key !== showing) {
+    toast(openForm.key === NEW ? NEW_DRAFT_KEPT : EDIT_DRAFT_KEPT);
   }
   openForm = null;
   // A new screen starts at its top (where Agent access shows requests waiting for approval);
@@ -345,7 +346,7 @@ function moveFocus(e: KeyboardEvent) {
 
 async function select(id: string) {
   selectedId = id;
-  setView("items");
+  setView("items", id);
   renderList();
   try {
     showDetail(await api.getItem(id));
@@ -516,14 +517,18 @@ function showDetail(item: Item) {
             "div",
             { class: "draft-note", role: "status" },
             h("span", {}, "You have unsaved changes to this login."),
-            button({ label: "Continue editing", icon: Pencil, variant: "primary", onClick: () => showForm(item) }),
-            button({
-              label: "Discard",
-              onClick: () => {
-                drafts.delete(item.id);
-                showDetail(item);
-              },
-            }),
+            h(
+              "div",
+              { class: "draft-actions" },
+              button({ label: "Continue editing", icon: Pencil, variant: "primary", onClick: () => showForm(item) }),
+              button({
+                label: "Discard",
+                onClick: () => {
+                  drafts.delete(item.id);
+                  showDetail(item);
+                },
+              }),
+            ),
           )
         : null,
       rows.length
@@ -549,6 +554,8 @@ function stopCode() {
 }
 
 async function remove(item: Item) {
+  // Its unsaved changes go with it (Undo restores the saved login, not the draft).
+  drafts.delete(item.id);
   const index = visibleItems().findIndex((i) => i.id === item.id);
   try {
     await api.deleteItem(item.id);
@@ -598,6 +605,8 @@ function showForm(item: Item | null) {
   };
   const draft = drafts.get(key);
   const start = draft ?? saved;
+  // Back at the draft: the toast that pointed here has done its job.
+  if (draft) dismissToast(key === NEW ? NEW_DRAFT_KEPT : EDIT_DRAFT_KEPT);
 
   const title = h("input", { value: start.title, required: true, autocomplete: "off" });
   const username = h("input", { value: start.username, autocomplete: "off", spellcheck: "false" });

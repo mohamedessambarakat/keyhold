@@ -132,8 +132,12 @@ export interface Preset {
 
 export interface ImportResult {
   ids: string[];
-  duplicates: number;
+  /** Already in Keyhold. */
+  existing: number;
+  /** The same login more than once in the file; imported once. */
+  repeated: number;
   skipped: number;
+  at: number;
   file: string;
 }
 
@@ -182,7 +186,7 @@ export const api = {
   installUpdate: () => invoke<void>("install_update"),
   exportCsv: (password: string) => invoke<string | null>("export_csv", { password }),
   importCsv: () => invoke<ImportResult | null>("import_csv"),
-  undoImport: (ids: string[]) => invoke<number>("undo_import", { ids }),
+  undoImport: (ids: string[], at: number) => invoke<number>("undo_import", { ids, at }),
   onAgentChanged: (fn: () => void) => listen("agent-changed", fn),
   onLocked: (fn: () => void) => listen("locked", fn),
 };

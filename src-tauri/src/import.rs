@@ -18,11 +18,13 @@ pub struct Parsed {
 const NOT_CSV: &str = "That file isn't a password export Keyhold can read. Export a CSV from your password manager and pick that.";
 
 /// Header names each field goes by, across the common password managers.
-const TITLE: &[&str] = &["name", "title"];
-const URL: &[&str] = &["login_uri", "url", "website", "uri", "login url"];
-const USERNAME: &[&str] = &["login_username", "username", "user name", "login", "email", "user"];
+const TITLE: &[&str] = &["name", "title", "account"];
+const URL: &[&str] = &["login_uri", "url", "website", "web site", "uri", "login url"];
+const USERNAME: &[&str] = &["login_username", "username", "user name", "login name", "login", "user"];
+/// Used when the username column is missing or empty for a row (Proton fills only email).
+const EMAIL: &[&str] = &["email", "e-mail"];
 const PASSWORD: &[&str] = &["login_password", "password"];
-const TOTP: &[&str] = &["login_totp", "totp", "otpauth", "one-time password", "otp"];
+const TOTP: &[&str] = &["login_totp", "totp", "otpauth", "otpsecret", "one-time password", "otp"];
 const NOTES: &[&str] = &["notes", "note", "extra", "comments"];
 
 pub fn logins_from_csv(text: &str) -> Result<Parsed, String> {
@@ -31,7 +33,7 @@ pub fn logins_from_csv(text: &str) -> Result<Parsed, String> {
     let header: Vec<String> = header.iter().map(|h| h.trim().to_lowercase()).collect();
     let col = |names: &[&str]| names.iter().find_map(|n| header.iter().position(|h| h == n));
     let password_col = col(PASSWORD).ok_or(NOT_CSV)?;
-    let (title, url, username, totp, notes) = (col(TITLE), col(URL), col(USERNAME), col(TOTP), col(NOTES));
+    let (title, url, username, email, totp, notes) = (col(TITLE), col(URL), col(USERNAME), col(EMAIL), col(TOTP), col(NOTES));
     let kind = header.iter().position(|h| h == "type");
 
     let mut parsed = Parsed { items: Vec::new(), skipped: 0 };
@@ -44,7 +46,7 @@ pub fn logins_from_csv(text: &str) -> Result<Parsed, String> {
         let mut item = Item {
             id: uuid::Uuid::new_v4().to_string(),
             title: get(title),
-            username: get(username),
+            username: Some(get(username)).filter(|u| !u.is_empty()).unwrap_or_else(|| get(email)),
             password: row.get(password_col).map(|s| s.to_string()).unwrap_or_default(),
             url: get(url),
             totp: get(totp),
@@ -184,6 +186,17 @@ mod tests {
         assert!(p.items[0].totp.is_empty());
         assert!(p.items[0].notes.starts_with("old note\n\n2FA key from the import"));
         assert!(p.items[0].notes.ends_with("not a key"));
+    }
+
+    #[test]
+    fn reads_dashlane_proton_and_keepass_columns() {
+        let dashlane = logins_from_csv("username,title,password,note,url,category,otpSecret\nme,Site,pw,,site.example,,JBSWY3DPEHPK3PXP\n").unwrap();
+        assert_eq!(dashlane.items[0].totp, "JBSWY3DPEHPK3PXP");
+        let proton = logins_from_csv("type,name,url,email,username,password,note,totp\nlogin,Mail,mail.example,me@example.com,,pw,,\n").unwrap();
+        assert_eq!(proton.items[0].username, "me@example.com");
+        let keepass = logins_from_csv("\"Account\",\"Login Name\",\"Password\",\"Web Site\",\"Comments\"\n\"Bank\",\"me\",\"pw\",\"bank.example\",\"\"\n").unwrap();
+        let k = &keepass.items[0];
+        assert_eq!((k.title.as_str(), k.username.as_str(), k.url.as_str()), ("Bank", "me", "bank.example"));
     }
 
     #[test]

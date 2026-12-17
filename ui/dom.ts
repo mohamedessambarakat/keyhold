@@ -104,6 +104,13 @@ export function toast(message: string, o: ToastOpts = {}): void {
   setTimeout(close, o.ms ?? 4000);
 }
 
+/** Takes away a toast showing this message, if one is up. */
+export function dismissToast(message: string): void {
+  for (const t of document.querySelectorAll("#toasts .toast")) {
+    if (t.firstElementChild?.textContent === message) t.remove();
+  }
+}
+
 export function clearToasts(): void {
   document.getElementById("toasts")?.replaceChildren();
 }

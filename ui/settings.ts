@@ -64,9 +64,10 @@ function importCard(onItemsChanged: () => Promise<void>) {
       }
       if (!result) return;
       await onItemsChanged();
-      const { ids, duplicates, skipped, file } = result;
+      const { ids, existing, repeated, skipped, at, file } = result;
       const extra = [
-        duplicates ? `${plural(duplicates, "was", "were")} already in Keyhold` : "",
+        existing ? `${plural(existing, "was", "were")} already in Keyhold` : "",
+        repeated ? `${plural(repeated, "repeat", "repeats")} in the file left out` : "",
         skipped ? `${plural(skipped, "row wasn't a login", "rows weren't logins")}` : "",
       ].filter(Boolean).join(", ");
       const message = ids.length
@@ -79,9 +80,13 @@ function importCard(onItemsChanged: () => Promise<void>) {
               label: "Undo",
               run: async () => {
                 try {
-                  await api.undoImport(ids);
+                  const removed = await api.undoImport(ids, at);
                   await onItemsChanged();
-                  toast(`Removed the ${plural(ids.length, "imported login", "imported logins")}.`);
+                  const kept = ids.length - removed;
+                  toast(
+                    `Removed ${plural(removed, "imported login", "imported logins")}.` +
+                      (kept ? ` Kept ${plural(kept, "one", "ones")} you edited since.` : ""),
+                  );
                 } catch (err) {
                   toast(errorText(err), { tone: "error" });
                 }
