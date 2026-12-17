@@ -197,15 +197,12 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
     if cfg!(debug_assertions) {
         return Err("Dev builds don't install updates.".into());
     }
-    // On Windows the installer exits Keyhold without returning here, so lock the vault and
-    // close Keyhold's browser right before that happens.
+    // On Windows the installer exits Keyhold without returning here, so lock right before
+    // that happens (vault, browser and clipboard).
     let handle = app.clone();
     let update = app
         .updater_builder()
-        .on_before_exit(move || {
-            handle.state::<AppState>().vault.lock().unwrap().take();
-            crate::agent_commands::close_browser(&handle);
-        })
+        .on_before_exit(move || crate::lock_now(&handle, &handle.state::<AppState>()))
         .build()
         .map_err(|e| e.to_string())?
         .check()
@@ -219,8 +216,7 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
         .await
         .map_err(|e| format!("Couldn't install the update: {e}"))?;
     // macOS returns here: lock first so nothing decrypted outlives the restart.
-    app.state::<AppState>().vault.lock().unwrap().take();
-    crate::agent_commands::close_browser(&app);
+    crate::lock_now(&app, &app.state::<AppState>());
     app.restart();
 }
 

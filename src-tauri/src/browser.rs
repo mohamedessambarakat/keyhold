@@ -263,10 +263,18 @@ fn close_via_port_file(port_file: &Path) {
     let Ok(text) = std::fs::read_to_string(port_file) else { return };
     let mut lines = text.lines();
     let (Some(port), Some(path)) = (lines.next(), lines.next()) else { return };
-    let url = format!("ws://127.0.0.1:{}{}", port.trim(), path.trim());
-    if let Ok((mut ws, _)) = tokio_tungstenite::tungstenite::connect(url) {
-        let _ = ws.send(Message::text(json!({"id": 1, "method": "Browser.close"}).to_string()));
-        let _ = ws.read();
+    // This runs while locking, so whatever holds the port gets a few seconds at most.
+    if let Ok(port) = port.trim().parse::<u16>() {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        if let Ok(stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let url = format!("ws://127.0.0.1:{port}{}", path.trim());
+            if let Ok((mut ws, _)) = tokio_tungstenite::tungstenite::client(url, stream) {
+                let _ = ws.send(Message::text(json!({"id": 1, "method": "Browser.close"}).to_string()));
+                let _ = ws.read();
+            }
+        }
     }
     let _ = std::fs::remove_file(port_file);
 }
@@ -634,6 +642,26 @@ mod tests {
         assert!(!own_page_socket("ws://evil.example:5000/devtools/page/ABC", 5000));
         assert!(!own_page_socket("ws://127.0.0.1:5000/devtools/browser/ABC", 5000));
         assert!(!own_page_socket("ws://127.0.0.1:5000@evil.example/devtools/page/ABC", 5000));
+    }
+
+    #[test]
+    fn closing_never_hangs_on_a_silent_port() {
+        // Something holds the old port, accepts connections and never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for s in listener.incoming() {
+                held.push(s);
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let port_file = dir.path().join("DevToolsActivePort");
+        std::fs::write(&port_file, format!("{port}\n/devtools/browser/x\n")).unwrap();
+        let start = std::time::Instant::now();
+        close_via_port_file(&port_file);
+        assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+        assert!(!port_file.exists());
     }
 
     #[test]

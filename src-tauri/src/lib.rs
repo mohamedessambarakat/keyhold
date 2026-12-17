@@ -116,7 +116,7 @@ pub(crate) fn now_secs() -> u64 {
 #[tauri::command]
 fn status(state: State<AppState>) -> Status {
     Status {
-        exists: state.path.exists(),
+        exists: vault::exists(&state.path),
         unlocked: state.vault.lock().unwrap().is_some(),
         path: state.path.display().to_string(),
     }
@@ -151,12 +151,17 @@ async fn unlock(password: String, state: State<'_, AppState>) -> CmdResult<()> {
     Ok(())
 }
 
+/// Closing Keyhold's browser can take a moment, so this stays off the UI thread.
 #[tauri::command]
-fn lock(app: AppHandle, state: State<AppState>) {
-    lock_now(&app, &state);
+async fn lock(app: AppHandle) -> CmdResult<()> {
+    tauri::async_runtime::spawn_blocking(move || lock_now(&app, &app.state::<AppState>()))
+        .await
+        .map_err(|e| e.to_string())
 }
 
-fn lock_now(app: &AppHandle, state: &AppState) {
+/// Locks the vault and ends everything that depends on it: Keyhold's browser and anything
+/// Keyhold put on the clipboard. Also used before Keyhold quits or restarts for an update.
+pub(crate) fn lock_now(app: &AppHandle, state: &AppState) {
     state.vault.lock().unwrap().take();
     // Logged-in sessions in Keyhold's browser shouldn't outlive the unlocked vault.
     agent_commands::close_browser(app);
@@ -486,9 +491,13 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
-            // Keyhold's browser and its logged-in sessions never outlive Keyhold.
-            if let tauri::RunEvent::Exit = event {
-                agent_commands::close_browser(app);
+            // Keyhold's browser, its logged-in sessions and copied secrets never outlive Keyhold.
+            // This runs on ExitRequested: by Exit the clipboard plugin has already let go of
+            // the clipboard, and touching it then panics.
+            match event {
+                tauri::RunEvent::ExitRequested { .. } => lock_now(app, &app.state::<AppState>()),
+                tauri::RunEvent::Exit => agent_commands::close_browser(app),
+                _ => {}
             }
         });
 }
