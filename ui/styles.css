@@ -1,5 +1,6 @@
 /* Graphite. Tokens are the only place raw colours live; see DESIGN.md. */
 :root {
+  --sidebar-w: 280px;
   --bg: #0e0f10;
   --surface: #17191b;
   --surface-2: #1e2124;
@@ -102,7 +103,7 @@ input:focus-visible, textarea:focus-visible { outline: none; border-color: var(-
 .byline { color: #6b7176; font-size: 12px; }
 
 /* ---------- app shell ---------- */
-.app { height: 100vh; display: grid; grid-template-columns: 280px 1fr; }
+.app { height: 100vh; display: grid; grid-template-columns: var(--sidebar-w) 1fr; }
 .sidebar {
   display: flex; flex-direction: column; min-height: 0;
   border-right: 1px solid var(--border); background: var(--surface);
@@ -156,7 +157,8 @@ input:focus-visible, textarea:focus-visible { outline: none; border-color: var(-
 /* ---------- detail ---------- */
 .pane { overflow-y: auto; min-width: 0; }
 .detail {
-  max-width: 640px; margin: 0 auto; padding: 32px 32px 48px; display: grid; gap: 20px;
+  /* The bottom padding leaves room to scroll the last buttons clear of two toasts. */
+  max-width: 640px; margin: 0 auto; padding: 32px 32px 144px; display: grid; gap: 20px;
   animation: rise var(--dur) var(--ease);
 }
 .detail-head { display: flex; align-items: center; gap: 14px; }
@@ -206,6 +208,13 @@ input:focus-visible, textarea:focus-visible { outline: none; border-color: var(-
 #toasts {
   position: fixed; bottom: 16px; left: 50%; translate: -50% 0;
   display: grid; gap: 8px; justify-items: center; z-index: 10; pointer-events: none;
+  width: max-content; max-width: calc(100vw - 32px);
+}
+/* In the app, toasts keep to the bottom right of the content pane, clear of the sidebar's
+   controls and of the form's buttons on the left. */
+body:has(.app) #toasts {
+  left: auto; right: 24px; translate: none; justify-items: end;
+  max-width: min(420px, calc(100vw - var(--sidebar-w) - 48px));
 }
 .toast {
   display: flex; align-items: center; gap: 12px; padding: 8px 8px 8px 14px; min-height: 40px;
@@ -338,7 +347,7 @@ select:focus-visible { outline: none; border-color: var(--accent); }
 }
 
 @media (max-width: 640px) {
-  .app { grid-template-columns: 220px 1fr; }
+  :root { --sidebar-w: 220px; }
   .row { grid-template-columns: 1fr auto; }
   .row-label { grid-column: 1 / -1; }
 }
