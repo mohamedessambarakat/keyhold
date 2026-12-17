@@ -104,7 +104,17 @@ impl Browser {
         close_via_port_file(&port_file);
         self.close();
         let exe = find_browser().ok_or("Keyhold needs Google Chrome or Microsoft Edge for website logins. Install one of them.")?;
-        let _ = std::fs::remove_file(&port_file);
+        // Every start gets an empty profile, so no logged-in session survives a lock or a
+        // crash. A browser that just quit may still hold its files for a moment.
+        let mut wiped = wipe_profile(&self.profile_dir);
+        for _ in 0..20 {
+            if wiped.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            wiped = wipe_profile(&self.profile_dir);
+        }
+        wiped.map_err(|_| "Keyhold's previous browser is still closing. Try again in a moment.".to_string())?;
         let child = Command::new(&exe)
             .arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", self.profile_dir.display()))
@@ -157,6 +167,8 @@ impl Browser {
             let _ = c.kill();
             let _ = c.wait();
         }
+        // Best effort: the next start wipes it for certain.
+        let _ = wipe_profile(&self.profile_dir);
     }
 
     /// The one tab showing `site`. Refuses when there are none or several, so Keyhold never
@@ -245,6 +257,14 @@ fn close_via_port_file(port_file: &Path) {
         let _ = ws.read();
     }
     let _ = std::fs::remove_file(port_file);
+}
+
+/// Deletes the browser profile: cookies, storage and the rest of any logged-in session.
+fn wipe_profile(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 async fn get_json(url: &str) -> Result<Value, String> {
@@ -551,6 +571,19 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_wipes_the_logged_in_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let cookies = dir.path().join("browser-profile/Default/Network/Cookies");
+        std::fs::create_dir_all(cookies.parent().unwrap()).unwrap();
+        std::fs::write(&cookies, "session=abc").unwrap();
+        let browser = Browser::new(dir.path());
+        browser.close();
+        assert!(!dir.path().join("browser-profile").exists());
+        // No profile at all is fine too.
+        assert!(wipe_profile(&dir.path().join("browser-profile")).is_ok());
+    }
 
     #[test]
     fn site_matching_follows_domain_ownership() {

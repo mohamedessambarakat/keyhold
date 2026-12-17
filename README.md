@@ -62,7 +62,7 @@ AI agents (Claude Code, Codex, Cursor or any MCP-capable agent) can *use* your l
    - **Website logins** (for example your Instagram password, off until you switch it on): the agent calls `open_browser`, goes to the sign-in page in Keyhold's browser with its own browser tool, then calls `log_in`. Keyhold shows you the exact page and waits for **Allow**. Then it checks the page is really that site (https, same owner) and fills the username, password and 2FA code itself. Change-password and sign-up pages are refused.
 3. Keys Keyhold doesn't recognize: the agent asks with `request_access`, and you approve it in one click under Agent access.
 
-Website logins need Google Chrome or Microsoft Edge. Keyhold runs it with its own profile, so it never touches your everyday browser. Agent access listens on `127.0.0.1:7457`, this computer only.
+Website logins need Google Chrome or Microsoft Edge. Keyhold runs it with its own profile, so it never touches your everyday browser. That profile starts empty each time and is wiped when Keyhold locks, so no logged-in session outlives the unlocked vault. Agents can only open it while Keyhold is unlocked. Agent access listens on `127.0.0.1:7457`, this computer only.
 
 Keyhold sends each request over HTTPS to the approved host only, attaches the password itself and removes it from the response. Scripts can use the same access at `http://127.0.0.1:7457/proxy/<name>/<path>` with the `X-Keyhold-Token` header.
 

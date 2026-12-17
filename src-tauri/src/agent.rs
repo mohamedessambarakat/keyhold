@@ -154,8 +154,19 @@ impl AgentCore {
         }
     }
 
+    /// Logged-in sessions live in the browser, so it only runs while the vault is unlocked.
     pub async fn open_browser(&self) -> Result<String, String> {
+        let unlocked = || self.vault.lock().unwrap().is_some();
+        if !unlocked() {
+            return Err(LOCKED_MSG.into());
+        }
         self.browser.ensure_running().await?;
+        // Keyhold may have locked while the browser was starting; lock closes it, so make
+        // sure a browser started meanwhile doesn't stay up.
+        if !unlocked() {
+            self.close_browser();
+            return Err(LOCKED_MSG.into());
+        }
         Ok(format!(
             "Keyhold's browser is open. Drive it with your browser tool (the keyhold-browser MCP server, attached at {}). \
 Go to the site's sign-in page, then call log_in with the login's name. Never type passwords yourself.",
@@ -1524,6 +1535,16 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::LOCKED);
         assert_eq!(body_text(resp).await, LOCKED_MSG);
         let r = mcp(&core, json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_secrets","arguments":{}}})).await;
+        assert_eq!(r["result"]["isError"], true);
+        assert_eq!(r["result"]["content"][0]["text"], LOCKED_MSG);
+    }
+
+    #[tokio::test]
+    async fn open_browser_is_refused_while_locked() {
+        let (core, d) = core_with(Auth::Website, false, None);
+        // A profile left by an earlier session must not be reopened while locked.
+        std::fs::create_dir_all(d.path().join("browser-profile/Default")).unwrap();
+        let r = mcp(&core, json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"open_browser","arguments":{}}})).await;
         assert_eq!(r["result"]["isError"], true);
         assert_eq!(r["result"]["content"][0]["text"], LOCKED_MSG);
     }
