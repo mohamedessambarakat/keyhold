@@ -1,0 +1,44 @@
+[package]
+name = "keyhold"
+version = "0.1.0"
+description = "Keyhold - a local password manager with 2FA codes"
+authors = ["essam"]
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "keyhold_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+argon2 = "0.6.0"
+chacha20poly1305 = "0.11.0"
+zeroize = { version = "1.9.2", features = ["derive"] }
+getrandom = "0.4.4"
+totp-rs = { version = "6.0.0", features = ["otpauth", "zeroize"] }
+tauri-plugin-clipboard-manager = "2"
+uuid = { version = "1.29.3", features = ["v4"] }
+base64ct = { version = "1", features = ["alloc"] }
+tauri-plugin-single-instance = "2"
+
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
+
+[dev-dependencies]
+tempfile = "3.27.0"

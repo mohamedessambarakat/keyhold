@@ -1,0 +1,548 @@
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
+import "./styles.css";
+import {
+  Copy,
+  Eye,
+  EyeOff,
+  KeyRound,
+  Lock,
+  Pencil,
+  Plus,
+  Search,
+  ShieldCheck,
+  Trash2,
+} from "lucide";
+import { api, errorText, type CopyField, type Item, type ItemSummary } from "./api";
+import { busy, button, clearToasts, h, icon, toast } from "./dom";
+
+const root = document.getElementById("app")!;
+
+let items: ItemSummary[] = [];
+let selectedId: string | null = null;
+let query = "";
+let codeTimer: number | undefined;
+
+// ---------- screens ----------
+
+async function start() {
+  await api.onLocked(() => {
+    if (document.querySelector(".app")) showLock(true);
+  });
+  const status = await api.status();
+  if (status.unlocked) await showApp();
+  else showLock(status.exists);
+  reportActivity();
+}
+
+function showLock(exists: boolean) {
+  stopCode();
+  clearToasts();
+  items = [];
+  selectedId = null;
+  query = "";
+
+  const creating = !exists;
+  const pw = h("input", {
+    type: "password",
+    id: "pw",
+    autocomplete: exists ? "current-password" : "new-password",
+    required: true,
+  });
+  const confirm = creating
+    ? h("input", { type: "password", id: "pw2", autocomplete: "new-password", required: true })
+    : null;
+  const error = h("p", { class: "form-error", role: "alert" });
+  const submit = button({
+    label: creating ? "Create vault" : "Unlock",
+    variant: "primary",
+    type: "submit",
+  });
+
+  const form = h(
+    "form",
+    { class: "lock-card", novalidate: true },
+    h("div", { class: "lock-mark" }, icon(KeyRound, 22)),
+    h("h1", {}, creating ? "Create your vault" : "Unlock Keyhold"),
+    h(
+      "p",
+      { class: "muted" },
+      creating
+        ? "Choose a master password. It's the only key to your vault and can't be recovered, so write it down somewhere safe."
+        : "Enter your master password.",
+    ),
+    h("label", { class: "field" }, h("span", {}, "Master password"), pw),
+    confirm && h("label", { class: "field" }, h("span", {}, "Type it again"), confirm),
+    error,
+    submit,
+  );
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    error.textContent = "";
+    if (creating) {
+      if (pw.value.length < 10) return void (error.textContent = "Use at least 10 characters.");
+      if (pw.value !== confirm!.value) return void (error.textContent = "The two passwords don't match.");
+    } else if (!pw.value) {
+      return void (error.textContent = "Enter your master password.");
+    }
+    try {
+      await busy(submit, () => (creating ? api.createVault(pw.value) : api.unlock(pw.value)));
+      pw.value = "";
+      if (confirm) confirm.value = "";
+      await showApp();
+    } catch (err) {
+      error.textContent = errorText(err);
+      pw.select();
+    }
+  });
+
+  root.replaceChildren(h("div", { class: "lock-screen" }, form, h("p", { class: "byline" }, "by essam")));
+  pw.focus();
+}
+
+async function showApp() {
+  root.replaceChildren(
+    h(
+      "div",
+      { class: "app" },
+      h(
+        "aside",
+        { class: "sidebar" },
+        h(
+          "div",
+          { class: "sidebar-head" },
+          h("div", { class: "brand" }, icon(KeyRound, 16), h("span", {}, "Keyhold")),
+          button({ label: "New login (Ctrl+N)", icon: Plus, iconOnly: true, onClick: () => showForm(null) }),
+        ),
+        h(
+          "label",
+          { class: "search" },
+          icon(Search, 15),
+          h("input", {
+            type: "search",
+            id: "search",
+            placeholder: "Search logins",
+            "aria-label": "Search logins",
+            oninput: (e: Event) => {
+              query = (e.target as HTMLInputElement).value;
+              renderList();
+            },
+            onkeydown: (e: Event) => {
+              const k = e as KeyboardEvent;
+              if (k.key === "ArrowDown") {
+                k.preventDefault();
+                (document.querySelector(".list-item") as HTMLElement | null)?.focus();
+              }
+            },
+          }),
+        ),
+        h("ul", { class: "list", id: "list", "aria-label": "Logins" }),
+        h(
+          "div",
+          { class: "sidebar-foot" },
+          button({ label: "Lock", icon: Lock, onClick: () => void api.lock() }),
+          h("kbd", {}, "Ctrl L"),
+        ),
+      ),
+      h("main", { class: "pane", id: "pane" }),
+    ),
+  );
+  await refreshList();
+  if (items.length) await select(items[0].id);
+  else renderEmpty();
+}
+
+// ---------- list ----------
+
+async function refreshList() {
+  try {
+    items = await api.listItems();
+  } catch (err) {
+    toast(errorText(err), { tone: "error" });
+  }
+  renderList();
+}
+
+function visibleItems(): ItemSummary[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return items;
+  return items.filter((i) => [i.title, i.username, i.url].some((s) => s.toLowerCase().includes(q)));
+}
+
+function avatar(title: string, big = false) {
+  return h(
+    "span",
+    { class: big ? "avatar avatar-lg" : "avatar", "aria-hidden": "true" },
+    (title.trim()[0] ?? "?").toUpperCase(),
+  );
+}
+
+function renderList() {
+  const list = document.getElementById("list");
+  if (!list) return;
+  const shown = visibleItems();
+  if (!shown.length) {
+    list.replaceChildren(
+      h(
+        "li",
+        { class: "list-empty" },
+        items.length ? `No logins match "${query.trim()}".` : "Your logins will show up here.",
+      ),
+    );
+    return;
+  }
+  list.replaceChildren(
+    ...shown.map((i) =>
+      h(
+        "li",
+        {},
+        h(
+          "button",
+          {
+            type: "button",
+            class: "list-item",
+            "aria-current": i.id === selectedId ? "true" : undefined,
+            onclick: () => select(i.id),
+            onkeydown: (e: Event) => moveFocus(e as KeyboardEvent),
+          },
+          avatar(i.title),
+          h(
+            "span",
+            { class: "list-text" },
+            h("span", { class: "list-title" }, i.title),
+            h("span", { class: "list-sub" }, i.username || i.url || "\u00a0"),
+          ),
+          i.hasTotp ? h("span", { class: "list-badge", title: "Has 2FA code" }, icon(ShieldCheck, 14)) : null,
+        ),
+      ),
+    ),
+  );
+}
+
+function moveFocus(e: KeyboardEvent) {
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  e.preventDefault();
+  const buttons = [...document.querySelectorAll<HTMLElement>(".list-item")];
+  const i = buttons.indexOf(e.currentTarget as HTMLElement);
+  const next = buttons[i + (e.key === "ArrowDown" ? 1 : -1)];
+  if (next) next.focus();
+  else if (e.key === "ArrowUp") document.getElementById("search")?.focus();
+}
+
+async function select(id: string) {
+  selectedId = id;
+  renderList();
+  try {
+    showDetail(await api.getItem(id));
+  } catch (err) {
+    toast(errorText(err), { tone: "error" });
+  }
+}
+
+// ---------- detail ----------
+
+function pane() {
+  return document.getElementById("pane")!;
+}
+
+function renderEmpty() {
+  stopCode();
+  selectedId = null;
+  renderList();
+  pane().replaceChildren(
+    h(
+      "div",
+      { class: "empty" },
+      h("div", { class: "lock-mark" }, icon(KeyRound, 22)),
+      h("h2", {}, "No logins yet"),
+      h(
+        "p",
+        { class: "muted" },
+        "Save a login with its password and 2FA key, and Keyhold keeps the codes ready to copy.",
+      ),
+      button({ label: "Add your first login", icon: Plus, variant: "primary", onClick: () => showForm(null) }),
+    ),
+  );
+}
+
+function copyButton(id: string, field: CopyField, what: string) {
+  const btn = button({ label: `Copy ${what}`, icon: Copy, iconOnly: true });
+  btn.addEventListener("click", () =>
+    busy(btn, async () => {
+      try {
+        await api.copyField(id, field);
+        toast(`Copied ${what}. Clears in 30 seconds.`);
+      } catch (err) {
+        toast(errorText(err), { tone: "error" });
+      }
+    }),
+  );
+  return btn;
+}
+
+function row(label: string, value: Node, ...actions: Node[]) {
+  return h(
+    "div",
+    { class: "row" },
+    h("span", { class: "row-label" }, label),
+    h("div", { class: "row-value" }, value),
+    h("div", { class: "row-actions" }, ...actions),
+  );
+}
+
+const MASK = "••••••••••••";
+
+function showDetail(item: Item) {
+  stopCode();
+  const rows: Node[] = [];
+
+  if (item.username) {
+    rows.push(row("Username", h("span", {}, item.username), copyButton(item.id, "username", "username")));
+  }
+  if (item.password) {
+    const value = h("span", { class: "mono masked" }, MASK);
+    const toggle = button({ label: "Show password", icon: Eye, iconOnly: true });
+    toggle.addEventListener("click", () => {
+      const show = value.classList.contains("masked");
+      value.textContent = show ? item.password : MASK;
+      value.classList.toggle("masked", !show);
+      toggle.replaceChildren(icon(show ? EyeOff : Eye));
+      toggle.setAttribute("aria-label", show ? "Hide password" : "Show password");
+      toggle.title = show ? "Hide password" : "Show password";
+    });
+    rows.push(row("Password", value, toggle, copyButton(item.id, "password", "password")));
+  }
+  if (item.totp) {
+    const code = h("span", { class: "code" }, "––– –––");
+    const ring = h("span", { class: "ring", "aria-hidden": "true" });
+    const secs = h("span", { class: "ring-secs" });
+    rows.push(
+      row(
+        "One-time code",
+        h("span", { class: "code-wrap" }, code, h("span", { class: "ring-wrap", title: "Seconds left" }, ring, secs)),
+        copyButton(item.id, "totp", "code"),
+      ),
+    );
+    const tick = async () => {
+      try {
+        const c = await api.totpCode(item.id);
+        const half = Math.ceil(c.code.length / 2);
+        code.textContent = `${c.code.slice(0, half)} ${c.code.slice(half)}`;
+        ring.style.setProperty("--p", String(c.remaining / c.period));
+        ring.classList.toggle("is-low", c.remaining <= 5);
+        secs.textContent = String(c.remaining);
+      } catch {
+        stopCode();
+      }
+    };
+    void tick();
+    codeTimer = window.setInterval(tick, 1000);
+  }
+  if (item.url) rows.push(row("Website", h("span", { class: "url" }, item.url)));
+
+  pane().replaceChildren(
+    h(
+      "article",
+      { class: "detail" },
+      h(
+        "header",
+        { class: "detail-head" },
+        avatar(item.title, true),
+        h(
+          "div",
+          { class: "detail-title" },
+          h("h1", {}, item.title),
+          item.url ? h("p", { class: "muted" }, hostOf(item.url)) : null,
+        ),
+        h(
+          "div",
+          { class: "detail-actions" },
+          button({ label: "Edit", icon: Pencil, onClick: () => showForm(item) }),
+          button({
+            label: `Delete ${item.title}`,
+            icon: Trash2,
+            iconOnly: true,
+            variant: "danger",
+            onClick: () => void remove(item),
+          }),
+        ),
+      ),
+      rows.length
+        ? h("section", { class: "card" }, ...rows)
+        : h("p", { class: "muted" }, "Nothing saved for this login yet."),
+      item.notes ? h("section", { class: "notes" }, h("h2", {}, "Notes"), h("p", {}, item.notes)) : null,
+      h("p", { class: "stamp" }, `Edited ${new Date(item.updatedAt * 1000).toLocaleString()}`),
+    ),
+  );
+}
+
+function hostOf(url: string) {
+  try {
+    return new URL(url.includes("://") ? url : `https://${url}`).hostname;
+  } catch {
+    return url;
+  }
+}
+
+function stopCode() {
+  if (codeTimer !== undefined) window.clearInterval(codeTimer);
+  codeTimer = undefined;
+}
+
+async function remove(item: Item) {
+  const index = visibleItems().findIndex((i) => i.id === item.id);
+  try {
+    await api.deleteItem(item.id);
+  } catch (err) {
+    return toast(errorText(err), { tone: "error" });
+  }
+  await refreshList();
+  const shown = visibleItems();
+  const next = shown[Math.min(index, shown.length - 1)];
+  if (next) await select(next.id);
+  else renderEmpty();
+  toast(`Deleted ${item.title}.`, {
+    ms: 8000,
+    action: {
+      label: "Undo",
+      run: async () => {
+        try {
+          await api.restoreItem(item);
+          await refreshList();
+          await select(item.id);
+        } catch (err) {
+          toast(errorText(err), { tone: "error" });
+        }
+      },
+    },
+  });
+}
+
+// ---------- add / edit ----------
+
+function showForm(item: Item | null) {
+  stopCode();
+  const field = (label: string, input: HTMLElement, hint?: string) =>
+    h("label", { class: "field" }, h("span", {}, label), input, hint ? h("small", { class: "hint" }, hint) : null);
+
+  const title = h("input", { value: item?.title ?? "", required: true, autocomplete: "off" });
+  const username = h("input", { value: item?.username ?? "", autocomplete: "off", spellcheck: "false" });
+  const password = h("input", { type: "password", value: item?.password ?? "", autocomplete: "off", class: "mono" });
+  const reveal = button({ label: "Show password", icon: Eye, iconOnly: true });
+  reveal.addEventListener("click", () => {
+    const show = password.type === "password";
+    password.type = show ? "text" : "password";
+    reveal.replaceChildren(icon(show ? EyeOff : Eye));
+    reveal.setAttribute("aria-label", show ? "Hide password" : "Show password");
+    reveal.title = show ? "Hide password" : "Show password";
+  });
+  const url = h("input", { value: item?.url ?? "", autocomplete: "off", spellcheck: "false", placeholder: "github.com" });
+  const totp = h("input", { value: item?.totp ?? "", autocomplete: "off", spellcheck: "false", class: "mono" });
+  const notes = h("textarea", { rows: 4 });
+  notes.value = item?.notes ?? "";
+  const error = h("p", { class: "form-error", role: "alert" });
+  const save = button({ label: item ? "Save changes" : "Save login", variant: "primary", type: "submit" });
+
+  const cancel = () =>
+    item ? select(item.id) : items.length ? select(items[0].id) : renderEmpty();
+
+  const form = h(
+    "form",
+    { class: "detail form", novalidate: true },
+    h("h1", {}, item ? `Edit ${item.title}` : "New login"),
+    field("Name", title),
+    field("Username or email", username),
+    h(
+      "label",
+      { class: "field" },
+      h("span", {}, "Password"),
+      h("div", { class: "input-with-action" }, password, reveal),
+    ),
+    field("Website", url),
+    field("2FA setup key", totp, "Paste the key the site shows when you turn on 2FA, or its otpauth:// link."),
+    field("Notes", notes),
+    error,
+    h("div", { class: "form-actions" }, save, button({ label: "Cancel", onClick: () => void cancel() })),
+  );
+
+  form.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") void cancel();
+  });
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    error.textContent = "";
+    if (!title.value.trim()) {
+      error.textContent = "Give the login a name.";
+      return title.focus();
+    }
+    try {
+      const id = await busy(save, () =>
+        api.saveItem({
+          id: item?.id ?? null,
+          title: title.value,
+          username: username.value,
+          password: password.value,
+          url: url.value,
+          totp: totp.value,
+          notes: notes.value,
+        }),
+      );
+      await refreshList();
+      await select(id);
+      toast(item ? "Changes saved." : "Login saved.");
+    } catch (err) {
+      error.textContent = errorText(err);
+    }
+  });
+
+  if (!item) {
+    selectedId = null;
+    renderList();
+  }
+  pane().replaceChildren(form);
+  title.focus();
+}
+
+// ---------- keyboard, activity ----------
+
+document.addEventListener("keydown", (e) => {
+  if (!document.querySelector(".app")) return;
+  const mod = e.ctrlKey || e.metaKey;
+  const key = e.key.toLowerCase();
+  if (mod && key === "l") {
+    e.preventDefault();
+    void api.lock();
+  } else if (mod && key === "n") {
+    e.preventDefault();
+    showForm(null);
+  } else if ((mod && key === "f") || (e.key === "/" && !isTyping(e))) {
+    e.preventDefault();
+    const s = document.getElementById("search") as HTMLInputElement | null;
+    s?.focus();
+    s?.select();
+  }
+});
+
+function isTyping(e: Event) {
+  const t = e.target as HTMLElement;
+  return t.tagName === "INPUT" || t.tagName === "TEXTAREA";
+}
+
+/** Tells Rust the user is here, at most every 10 s, so auto-lock counts real idle time. */
+function reportActivity() {
+  let last = 0;
+  const ping = () => {
+    const now = Date.now();
+    if (now - last < 10_000) return;
+    last = now;
+    void api.activity().catch(() => {});
+  };
+  for (const ev of ["keydown", "pointerdown", "pointermove", "wheel"]) {
+    window.addEventListener(ev, ping, { passive: true });
+  }
+}
+
+start().catch((err) => {
+  root.replaceChildren(h("p", { class: "form-error", role: "alert" }, `Keyhold couldn't start: ${errorText(err)}`));
+});

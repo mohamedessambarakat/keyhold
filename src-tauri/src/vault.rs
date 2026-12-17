@@ -1,0 +1,397 @@
+//! The encrypted vault file.
+//!
+//! On disk the vault is a small JSON envelope: Argon2id parameters, a salt, a nonce and the
+//! XChaCha20-Poly1305 ciphertext of the item list. The envelope header is bound to the
+//! ciphertext as associated data, so nobody can weaken the KDF settings without the file
+//! failing to open.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64ct::{Base64, Encoding};
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+pub const MIN_PASSWORD_LEN: usize = 10;
+const FORMAT: &str = "keyhold-vault";
+const VERSION: u32 = 1;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    AlreadyExists,
+    NotFound,
+    PasswordTooShort,
+    WrongPasswordOrDamaged,
+    Corrupt(String),
+    Io(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::AlreadyExists => write!(f, "A vault already exists here."),
+            Error::NotFound => write!(f, "No vault found. Create one first."),
+            Error::PasswordTooShort => {
+                write!(f, "Use at least {MIN_PASSWORD_LEN} characters for the master password.")
+            }
+            Error::WrongPasswordOrDamaged => {
+                write!(f, "Wrong master password, or the vault file is damaged.")
+            }
+            Error::Corrupt(why) => write!(f, "The vault file can't be read: {why}"),
+            Error::Io(why) => write!(f, "Couldn't access the vault file: {why}"),
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e.to_string())
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+pub struct Item {
+    pub id: String,
+    pub title: String,
+    pub username: String,
+    pub password: String,
+    pub url: String,
+    /// otpauth:// link or base32 key; empty when the login has no 2FA.
+    pub totp: String,
+    pub notes: String,
+    pub updated_at: u64,
+}
+
+/// Never prints the secrets, so a stray `{:?}` can't leak them into a log.
+impl std::fmt::Debug for Item {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Item").field("id", &self.id).field("title", &self.title).finish_non_exhaustive()
+    }
+}
+
+#[derive(Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+struct Contents {
+    items: Vec<Item>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Kdf {
+    m_kib: u32,
+    t: u32,
+    p: u32,
+}
+
+const DEFAULT_KDF: Kdf = Kdf { m_kib: 64 * 1024, t: 3, p: 4 };
+
+#[derive(Serialize, Deserialize)]
+struct Envelope {
+    format: String,
+    version: u32,
+    kdf: Kdf,
+    salt: String,
+    nonce: String,
+    ciphertext: String,
+}
+
+/// An unlocked vault. Dropping it wipes the key and the decrypted items from memory.
+pub struct Vault {
+    path: PathBuf,
+    kdf: Kdf,
+    salt: [u8; 16],
+    key: Zeroizing<[u8; 32]>,
+    contents: Contents,
+}
+
+impl Vault {
+    pub fn create(path: &Path, password: &str) -> Result<Vault, Error> {
+        Self::create_with_kdf(path, password, DEFAULT_KDF)
+    }
+
+    fn create_with_kdf(path: &Path, password: &str, kdf: Kdf) -> Result<Vault, Error> {
+        if password.chars().count() < MIN_PASSWORD_LEN {
+            return Err(Error::PasswordTooShort);
+        }
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        // Claim the path atomically so two creates can never both succeed.
+        match fs::OpenOptions::new().write(true).create_new(true).open(path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(Error::AlreadyExists),
+            Err(e) => return Err(e.into()),
+        }
+        let result = (|| {
+            let mut salt = [0u8; 16];
+            random(&mut salt);
+            let key = derive_key(password, &salt, kdf)?;
+            let vault = Vault { path: path.to_path_buf(), kdf, salt, key, contents: Contents::default() };
+            vault.save()?;
+            Ok(vault)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(path);
+        }
+        result
+    }
+
+    pub fn open(path: &Path, password: &str) -> Result<Vault, Error> {
+        let raw = match fs::read(path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Error::NotFound),
+            Err(e) => return Err(e.into()),
+        };
+        let env: Envelope =
+            serde_json::from_slice(&raw).map_err(|e| Error::Corrupt(e.to_string()))?;
+        if env.format != FORMAT || env.version != VERSION {
+            return Err(Error::Corrupt("unknown file format or version".into()));
+        }
+        let salt: [u8; 16] = decode(&env.salt)?
+            .try_into()
+            .map_err(|_| Error::Corrupt("bad salt".into()))?;
+        let nonce: [u8; 24] = decode(&env.nonce)?
+            .try_into()
+            .map_err(|_| Error::Corrupt("bad nonce".into()))?;
+        let ciphertext = decode(&env.ciphertext)?;
+
+        let key = derive_key(password, &salt, env.kdf)?;
+        let cipher = XChaCha20Poly1305::new((&*key).into());
+        let aad = header_aad(env.kdf, &salt);
+        let plaintext = Zeroizing::new(
+            cipher
+                .decrypt(&XNonce::from(nonce), Payload { msg: &ciphertext, aad: &aad })
+                .map_err(|_| Error::WrongPasswordOrDamaged)?,
+        );
+        let contents: Contents =
+            serde_json::from_slice(&plaintext).map_err(|e| Error::Corrupt(e.to_string()))?;
+        Ok(Vault { path: path.to_path_buf(), kdf: env.kdf, salt, key, contents })
+    }
+
+    pub fn items(&self) -> &[Item] {
+        &self.contents.items
+    }
+
+    pub fn item(&self, id: &str) -> Option<&Item> {
+        self.contents.items.iter().find(|i| i.id == id)
+    }
+
+    /// Inserts the item, or replaces the one with the same id, then saves.
+    /// On a failed save memory is rolled back, so it never drifts from the file.
+    pub fn upsert(&mut self, item: Item) -> Result<(), Error> {
+        let previous = match self.contents.items.iter_mut().find(|i| i.id == item.id) {
+            Some(existing) => Some(std::mem::replace(existing, item.clone())),
+            None => {
+                self.contents.items.push(item.clone());
+                None
+            }
+        };
+        if let Err(e) = self.save() {
+            let pos = self.contents.items.iter().position(|i| i.id == item.id).expect("just inserted");
+            match previous {
+                Some(old) => self.contents.items[pos] = old,
+                None => drop(self.contents.items.remove(pos)),
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Removes the item and saves; returns it so the caller can offer Undo.
+    pub fn remove(&mut self, id: &str) -> Result<Option<Item>, Error> {
+        let Some(pos) = self.contents.items.iter().position(|i| i.id == id) else {
+            return Ok(None);
+        };
+        let removed = self.contents.items.remove(pos);
+        if let Err(e) = self.save() {
+            self.contents.items.insert(pos, removed);
+            return Err(e);
+        }
+        Ok(Some(removed))
+    }
+
+    /// Encrypts with a fresh nonce and replaces the file atomically, so a crash mid-save
+    /// leaves the previous vault intact.
+    fn save(&self) -> Result<(), Error> {
+        // Size the buffer up front: a growing Vec would leave stale plaintext copies in freed memory.
+        let estimate: usize = self.contents.items.iter().map(|i| {
+            i.id.len() + i.title.len() + i.username.len() + i.password.len() + i.url.len() + i.totp.len() + i.notes.len()
+        }).sum();
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(estimate * 2 + 256 * (self.contents.items.len() + 1)));
+        serde_json::to_writer(&mut *plaintext, &self.contents).map_err(|e| Error::Corrupt(e.to_string()))?;
+        let mut nonce = [0u8; 24];
+        random(&mut nonce);
+        let cipher = XChaCha20Poly1305::new((&*self.key).into());
+        let aad = header_aad(self.kdf, &self.salt);
+        let ciphertext = cipher
+            .encrypt(&XNonce::from(nonce), Payload { msg: &plaintext, aad: &aad })
+            .map_err(|_| Error::Corrupt("encryption failed".into()))?;
+        let env = Envelope {
+            format: FORMAT.into(),
+            version: VERSION,
+            kdf: self.kdf,
+            salt: Base64::encode_string(&self.salt),
+            nonce: Base64::encode_string(&nonce),
+            ciphertext: Base64::encode_string(&ciphertext),
+        };
+        let json = serde_json::to_vec(&env).map_err(|e| Error::Corrupt(e.to_string()))?;
+
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let tmp = self.path.with_extension("keyhold.tmp");
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(&json)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}
+
+fn header_aad(kdf: Kdf, salt: &[u8]) -> Vec<u8> {
+    format!(
+        "{FORMAT}:v{VERSION}:argon2id:{}:{}:{}:{}",
+        kdf.m_kib,
+        kdf.t,
+        kdf.p,
+        Base64::encode_string(salt)
+    )
+    .into_bytes()
+}
+
+fn derive_key(password: &str, salt: &[u8], kdf: Kdf) -> Result<Zeroizing<[u8; 32]>, Error> {
+    // Refuse settings an attacker could plant to make the file cheap to brute-force,
+    // or so large that opening it exhausts memory.
+    if !(8 * 1024..=1024 * 1024).contains(&kdf.m_kib) || !(1..=10).contains(&kdf.t) || !(1..=16).contains(&kdf.p)
+    {
+        return Err(Error::Corrupt("unsupported key settings".into()));
+    }
+    let params = Params::new(kdf.m_kib, kdf.t, kdf.p, Some(32))
+        .map_err(|e| Error::Corrupt(e.to_string()))?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(password.as_bytes(), salt, &mut *key)
+        .map_err(|e| Error::Corrupt(e.to_string()))?;
+    Ok(key)
+}
+
+fn decode(s: &str) -> Result<Vec<u8>, Error> {
+    Base64::decode_vec(s).map_err(|_| Error::Corrupt("bad base64".into()))
+}
+
+fn random(buf: &mut [u8]) {
+    getrandom::fill(buf).expect("the OS random number generator is unavailable");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Small KDF settings keep the tests fast; the format and checks are the same.
+    const TEST_KDF: Kdf = Kdf { m_kib: 8 * 1024, t: 1, p: 1 };
+    const PW: &str = "correct horse battery";
+
+    fn new_vault(dir: &tempfile::TempDir) -> (PathBuf, Vault) {
+        let path = dir.path().join("vault.keyhold");
+        let vault = Vault::create_with_kdf(&path, PW, TEST_KDF).unwrap();
+        (path, vault)
+    }
+
+    fn login(id: &str) -> Item {
+        let mut item = Item::default();
+        item.id = id.into();
+        item.title = "GitHub".into();
+        item.username = "user@example.com".into();
+        item.password = "s3cret-pass".into();
+        item
+    }
+
+    #[test]
+    fn saved_items_come_back_after_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut vault) = new_vault(&dir);
+        vault.upsert(login("a")).unwrap();
+        drop(vault);
+
+        let reopened = Vault::open(&path, PW).unwrap();
+        assert_eq!(reopened.items().len(), 1);
+        assert_eq!(reopened.item("a").unwrap().password, "s3cret-pass");
+    }
+
+    #[test]
+    fn file_on_disk_does_not_contain_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut vault) = new_vault(&dir);
+        vault.upsert(login("a")).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("s3cret-pass"));
+        assert!(!raw.contains("user@example.com"));
+    }
+
+    #[test]
+    fn wrong_password_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = new_vault(&dir);
+        assert_eq!(Vault::open(&path, "not the password").err(), Some(Error::WrongPasswordOrDamaged));
+    }
+
+    #[test]
+    fn tampered_ciphertext_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut vault) = new_vault(&dir);
+        vault.upsert(login("a")).unwrap();
+        let mut env: Envelope = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut ct = decode(&env.ciphertext).unwrap();
+        ct[0] ^= 1;
+        env.ciphertext = Base64::encode_string(&ct);
+        fs::write(&path, serde_json::to_vec(&env).unwrap()).unwrap();
+        assert_eq!(Vault::open(&path, PW).err(), Some(Error::WrongPasswordOrDamaged));
+    }
+
+    #[test]
+    fn weakened_kdf_settings_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = new_vault(&dir);
+        let mut env: Envelope = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        env.kdf.t = 2; // valid range, but not what the ciphertext was bound to
+        fs::write(&path, serde_json::to_vec(&env).unwrap()).unwrap();
+        assert_eq!(Vault::open(&path, PW).err(), Some(Error::WrongPasswordOrDamaged));
+    }
+
+    #[test]
+    fn short_master_password_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.keyhold");
+        assert_eq!(Vault::create_with_kdf(&path, "short", TEST_KDF).err(), Some(Error::PasswordTooShort));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn create_refuses_to_overwrite_an_existing_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, _) = new_vault(&dir);
+        assert_eq!(Vault::create_with_kdf(&path, PW, TEST_KDF).err(), Some(Error::AlreadyExists));
+    }
+
+    #[test]
+    fn remove_returns_the_item_and_upsert_restores_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut vault) = new_vault(&dir);
+        vault.upsert(login("a")).unwrap();
+        let removed = vault.remove("a").unwrap().unwrap();
+        assert!(Vault::open(&path, PW).unwrap().items().is_empty());
+        vault.upsert(removed).unwrap();
+        assert_eq!(Vault::open(&path, PW).unwrap().item("a").unwrap().title, "GitHub");
+    }
+
+    #[test]
+    fn opening_a_missing_vault_says_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Vault::open(&dir.path().join("nope"), PW).err(), Some(Error::NotFound));
+    }
+}

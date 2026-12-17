@@ -1,0 +1,316 @@
+mod totp;
+mod vault;
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_clipboard_manager::ClipboardExt;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use vault::{Item, Vault};
+
+const AUTO_LOCK_AFTER: Duration = Duration::from_secs(5 * 60);
+const CLIPBOARD_CLEAR_AFTER: Duration = Duration::from_secs(30);
+
+struct AppState {
+    path: PathBuf,
+    vault: Mutex<Option<Vault>>,
+    last_activity: Mutex<Instant>,
+    /// What Keyhold last put on the clipboard and a counter per copy, so a timer only
+    /// ever clears its own copy, never a newer one or something the user copied.
+    copied: Mutex<(u64, Option<Zeroizing<String>>)>,
+}
+
+type CmdResult<T> = Result<T, String>;
+
+impl AppState {
+    fn touch(&self) {
+        *self.last_activity.lock().unwrap() = Instant::now();
+    }
+
+    /// Runs `f` on the unlocked vault and counts as activity.
+    fn with_vault<T>(&self, f: impl FnOnce(&mut Vault) -> CmdResult<T>) -> CmdResult<T> {
+        self.touch();
+        let mut guard = self.vault.lock().unwrap();
+        let vault = guard.as_mut().ok_or("The vault is locked.")?;
+        f(vault)
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Status {
+    exists: bool,
+    unlocked: bool,
+    path: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ItemSummary {
+    id: String,
+    title: String,
+    username: String,
+    url: String,
+    has_totp: bool,
+}
+
+#[derive(Deserialize, Zeroize, ZeroizeOnDrop)]
+#[serde(rename_all = "camelCase")]
+struct ItemInput {
+    id: Option<String>,
+    title: String,
+    username: String,
+    password: String,
+    url: String,
+    totp: String,
+    notes: String,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[tauri::command]
+fn status(state: State<AppState>) -> Status {
+    Status {
+        exists: state.path.exists(),
+        unlocked: state.vault.lock().unwrap().is_some(),
+        path: state.path.display().to_string(),
+    }
+}
+
+#[tauri::command]
+async fn create_vault(password: String, state: State<'_, AppState>) -> CmdResult<()> {
+    let password = Zeroizing::new(password);
+    let path = state.path.clone();
+    // Argon2id takes a noticeable moment; keep it off the UI thread.
+    let vault = tauri::async_runtime::spawn_blocking(move || Vault::create(&path, &password))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    // Touch first, or the auto-lock thread could see an old idle time and relock at once.
+    state.touch();
+    *state.vault.lock().unwrap() = Some(vault);
+    Ok(())
+}
+
+#[tauri::command]
+async fn unlock(password: String, state: State<'_, AppState>) -> CmdResult<()> {
+    let password = Zeroizing::new(password);
+    let path = state.path.clone();
+    let vault = tauri::async_runtime::spawn_blocking(move || Vault::open(&path, &password))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    // Touch first, or the auto-lock thread could see an old idle time and relock at once.
+    state.touch();
+    *state.vault.lock().unwrap() = Some(vault);
+    Ok(())
+}
+
+#[tauri::command]
+fn lock(app: AppHandle, state: State<AppState>) {
+    lock_now(&app, &state);
+}
+
+fn lock_now(app: &AppHandle, state: &AppState) {
+    state.vault.lock().unwrap().take();
+    clear_clipboard_if_ours(app, state, None);
+    let _ = app.emit("locked", ());
+}
+
+#[tauri::command]
+fn list_items(state: State<AppState>) -> CmdResult<Vec<ItemSummary>> {
+    state.with_vault(|v| {
+        let mut items: Vec<ItemSummary> = v
+            .items()
+            .iter()
+            .map(|i| ItemSummary {
+                id: i.id.clone(),
+                title: i.title.clone(),
+                username: i.username.clone(),
+                url: i.url.clone(),
+                has_totp: !i.totp.is_empty(),
+            })
+            .collect();
+        items.sort_by_key(|i| i.title.to_lowercase());
+        Ok(items)
+    })
+}
+
+#[tauri::command]
+fn get_item(id: String, state: State<AppState>) -> CmdResult<Item> {
+    state.with_vault(|v| v.item(&id).cloned().ok_or_else(|| "That login no longer exists.".into()))
+}
+
+/// The one gate every item passes before it is written, whichever command it came from.
+fn validated(mut item: Item) -> CmdResult<Item> {
+    item.title = item.title.trim().into();
+    item.username = item.username.trim().into();
+    item.url = item.url.trim().into();
+    item.totp = item.totp.trim().into();
+    if item.title.is_empty() {
+        return Err("Give the login a name.".into());
+    }
+    if !item.totp.is_empty() {
+        totp::parse(&item.totp)?;
+    }
+    if uuid::Uuid::parse_str(&item.id).is_err() {
+        return Err("That login has an invalid id.".into());
+    }
+    Ok(item)
+}
+
+/// Saving encrypts and fsyncs; do it off the main thread so the window never stalls.
+async fn write_blocking<T: Send + 'static>(
+    app: AppHandle,
+    f: impl FnOnce(&mut Vault) -> CmdResult<T> + Send + 'static,
+) -> CmdResult<T> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().with_vault(f))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn save_item(input: ItemInput, app: AppHandle) -> CmdResult<String> {
+    let item = validated(Item {
+        id: input.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+        title: input.title.clone(),
+        username: input.username.clone(),
+        password: input.password.clone(),
+        url: input.url.clone(),
+        totp: input.totp.clone(),
+        notes: input.notes.clone(),
+        updated_at: now_secs(),
+    })?;
+    let id = item.id.clone();
+    write_blocking(app, move |v| v.upsert(item).map_err(|e| e.to_string())).await?;
+    Ok(id)
+}
+
+#[tauri::command]
+async fn delete_item(id: String, app: AppHandle) -> CmdResult<()> {
+    write_blocking(app, move |v| v.remove(&id).map(|_| ()).map_err(|e| e.to_string())).await
+}
+
+/// Puts a deleted item back exactly as it was (the Undo toast).
+#[tauri::command]
+async fn restore_item(item: Item, app: AppHandle) -> CmdResult<()> {
+    let item = validated(item)?;
+    write_blocking(app, move |v| v.upsert(item).map_err(|e| e.to_string())).await
+}
+
+#[tauri::command]
+fn totp_code(id: String, state: State<AppState>) -> CmdResult<totp::Code> {
+    // Codes refresh on a timer, so this deliberately does not count as activity.
+    let guard = state.vault.lock().unwrap();
+    let vault = guard.as_ref().ok_or("The vault is locked.")?;
+    let item = vault.item(&id).ok_or("That login no longer exists.")?;
+    totp::code_at(&item.totp, now_secs())
+}
+
+/// Copies a field without sending it through the page. Cleared after 30 seconds
+/// unless something else has been copied since.
+#[tauri::command]
+fn copy_field(id: String, field: String, app: AppHandle, state: State<AppState>) -> CmdResult<()> {
+    let value = Zeroizing::new(state.with_vault(|v| {
+        let item = v.item(&id).ok_or("That login no longer exists.")?;
+        match field.as_str() {
+            "username" => Ok(item.username.clone()),
+            "password" => Ok(item.password.clone()),
+            "totp" => Ok(totp::code_at(&item.totp, now_secs())?.code),
+            _ => Err("Unknown field.".to_string()),
+        }
+    })?);
+    // write_secret keeps it out of Windows clipboard history and cloud clipboard.
+    app.clipboard().write_secret(value.as_str()).map_err(|e| e.to_string())?;
+    let generation = {
+        let mut copied = state.copied.lock().unwrap();
+        copied.0 += 1;
+        copied.1 = Some(value);
+        copied.0
+    };
+
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(CLIPBOARD_CLEAR_AFTER);
+        clear_clipboard_if_ours(&app, &app.state::<AppState>(), Some(generation));
+    });
+    Ok(())
+}
+
+/// Clears the clipboard if it still holds what Keyhold put there. With `generation`, only
+/// that copy counts, so an old timer leaves a newer copy its full 30 seconds.
+fn clear_clipboard_if_ours(app: &AppHandle, state: &AppState, generation: Option<u64>) {
+    let mut copied = state.copied.lock().unwrap();
+    if generation.is_some_and(|g| g != copied.0) {
+        return;
+    }
+    let Some(ours) = copied.1.take() else { return };
+    let current = Zeroizing::new(app.clipboard().read_text().unwrap_or_default());
+    // Anything else on the clipboard is the user's own copy: leave it alone.
+    if *current == *ours {
+        let _ = app.clipboard().clear();
+    }
+}
+
+/// The page reports keyboard and mouse use so auto-lock measures real idle time.
+#[tauri::command]
+fn activity(state: State<AppState>) {
+    state.touch();
+}
+
+fn spawn_auto_lock(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let state = app.state::<AppState>();
+        let idle = state.last_activity.lock().unwrap().elapsed();
+        if idle >= AUTO_LOCK_AFTER && state.vault.lock().unwrap().is_some() {
+            lock_now(&app, &state);
+        }
+    });
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        // Two copies would each hold their own item list and overwrite each other's saves.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .setup(|app| {
+            let path = app.path().app_data_dir()?.join("vault.keyhold");
+            app.manage(AppState {
+                path,
+                vault: Mutex::new(None),
+                last_activity: Mutex::new(Instant::now()),
+                copied: Mutex::new((0, None)),
+            });
+            spawn_auto_lock(app.handle().clone());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            status,
+            create_vault,
+            unlock,
+            lock,
+            list_items,
+            get_item,
+            save_item,
+            delete_item,
+            restore_item,
+            totp_code,
+            copy_field,
+            activity
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
