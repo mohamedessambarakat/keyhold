@@ -80,8 +80,19 @@ impl Browser {
         }
     }
 
+    /// Chrome's DevTools port, only while the browser Keyhold started is still running:
+    /// once it exits, any program could be listening on that port.
+    fn live_chrome_port(&self) -> Option<u16> {
+        let running = self.child.lock().unwrap().as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)));
+        let mut port = self.chrome_port.lock().unwrap();
+        if !running {
+            *port = None;
+        }
+        *port
+    }
+
     fn chrome_base(&self) -> Option<String> {
-        self.chrome_port.lock().unwrap().map(|p| format!("http://127.0.0.1:{p}"))
+        self.live_chrome_port().map(|p| format!("http://127.0.0.1:{p}"))
     }
 
     async fn chrome_alive(&self) -> bool {
@@ -174,8 +185,8 @@ impl Browser {
     /// The one tab showing `site`. Refuses when there are none or several, so Keyhold never
     /// guesses which page the user is approving.
     pub async fn find_login_tab(&self, site: &str) -> Result<LoginTab, String> {
-        let base = match (self.chrome_alive().await, self.chrome_base()) {
-            (true, Some(b)) => b,
+        let (base, port) = match (self.chrome_alive().await, self.live_chrome_port()) {
+            (true, Some(p)) => (format!("http://127.0.0.1:{p}"), p),
             _ => return Err("Keyhold's browser isn't open. Call open_browser first.".into()),
         };
         let targets: Vec<Value> = serde_json::from_value(get_json(&format!("{base}/json/list")).await?).map_err(|e| e.to_string())?;
@@ -186,7 +197,8 @@ impl Browser {
                 let url = t["url"].as_str()?;
                 let host = fillable_host(url)?;
                 let ws = t["webSocketDebuggerUrl"].as_str()?.to_string();
-                site_matches(&host, site).then(|| LoginTab { url: url.to_string(), ws })
+                // Keyhold types passwords into this socket: it must be a page of its own browser.
+                (own_page_socket(&ws, port) && site_matches(&host, site)).then(|| LoginTab { url: url.to_string(), ws })
             })
             .collect();
         match matching.len() {
@@ -257,6 +269,17 @@ fn close_via_port_file(port_file: &Path) {
         let _ = ws.read();
     }
     let _ = std::fs::remove_file(port_file);
+}
+
+/// True for a DevTools page socket on Keyhold's own browser: ws://127.0.0.1:<port>/devtools/page/...
+fn own_page_socket(ws: &str, port: u16) -> bool {
+    let Ok(u) = url::Url::parse(ws) else { return false };
+    u.scheme() == "ws"
+        && u.username().is_empty()
+        && u.password().is_none()
+        && u.host_str() == Some("127.0.0.1")
+        && u.port() == Some(port)
+        && u.path().starts_with("/devtools/page/")
 }
 
 /// Deletes the browser profile: cookies, storage and the rest of any logged-in session.
@@ -571,6 +594,47 @@ impl Page {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in that answers like Chrome's DevTools endpoint, with one sign-in tab.
+    async fn fake_devtools(ws_url: String) -> u16 {
+        let version = json!({"Browser": "Fake", "webSocketDebuggerUrl": "ws://127.0.0.1:1/devtools/browser/fake"});
+        let list = json!([{"type": "page", "url": "https://github.com/login", "webSocketDebuggerUrl": ws_url}]);
+        let app = Router::new()
+            .route("/json/version", get(move || async move { axum::Json(version) }))
+            .route("/json/list", get(move || async move { axum::Json(list) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        port
+    }
+
+    fn exited_child() -> Child {
+        let mut c = if cfg!(windows) { Command::new("cmd").args(["/C", "exit"]).spawn() } else { Command::new("true").spawn() }.unwrap();
+        c.wait().unwrap();
+        c
+    }
+
+    #[tokio::test]
+    async fn a_program_on_a_dead_browsers_port_is_not_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let browser = Browser::new(dir.path());
+        // Keyhold's Chrome has exited; another program now answers on its old port.
+        let port = fake_devtools("ws://127.0.0.1:9/devtools/page/x".into()).await;
+        *browser.chrome_port.lock().unwrap() = Some(port);
+        *browser.child.lock().unwrap() = Some(exited_child());
+        let err = browser.find_login_tab("github.com").await.err().expect("must refuse");
+        assert!(err.contains("isn't open"), "{err}");
+        assert!(browser.chrome_port.lock().unwrap().is_none(), "the stale port is forgotten");
+    }
+
+    #[test]
+    fn only_page_sockets_on_keyholds_own_browser_are_accepted() {
+        assert!(own_page_socket("ws://127.0.0.1:5000/devtools/page/ABC", 5000));
+        assert!(!own_page_socket("ws://127.0.0.1:5001/devtools/page/ABC", 5000));
+        assert!(!own_page_socket("ws://evil.example:5000/devtools/page/ABC", 5000));
+        assert!(!own_page_socket("ws://127.0.0.1:5000/devtools/browser/ABC", 5000));
+        assert!(!own_page_socket("ws://127.0.0.1:5000@evil.example/devtools/page/ABC", 5000));
+    }
 
     #[test]
     fn closing_wipes_the_logged_in_profile() {
