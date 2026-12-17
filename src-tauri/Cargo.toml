@@ -20,7 +20,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 argon2 = "0.6.0"
 chacha20poly1305 = "0.11.0"
 zeroize = { version = "1.9.2", features = ["derive"] }
@@ -30,6 +30,11 @@ tauri-plugin-clipboard-manager = "2"
 uuid = { version = "1.29.3", features = ["v4"] }
 base64ct = { version = "1", features = ["alloc"] }
 tauri-plugin-single-instance = "2"
+axum = "0.8"
+url = "2"
+toml_edit = "0.25"
+tokio = { version = "1", features = ["net", "sync", "macros", "rt", "time"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "charset"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
@@ -42,3 +47,4 @@ strip = true
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tower = { version = "0.5", features = ["util"] }

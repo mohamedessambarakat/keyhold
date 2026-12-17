@@ -2,6 +2,7 @@ import "@fontsource-variable/geist";
 import "@fontsource-variable/geist-mono";
 import "./styles.css";
 import {
+  Bot,
   Copy,
   Eye,
   EyeOff,
@@ -14,6 +15,7 @@ import {
   Trash2,
 } from "lucide";
 import { api, errorText, type CopyField, type Item, type ItemSummary } from "./api";
+import { loadStatus, pendingCount, renderAgentScreen } from "./agents";
 import { busy, button, clearToasts, h, icon, toast } from "./dom";
 
 const root = document.getElementById("app")!;
@@ -22,12 +24,20 @@ let items: ItemSummary[] = [];
 let selectedId: string | null = null;
 let query = "";
 let codeTimer: number | undefined;
+let view: "items" | "agent" = "items";
 
 // ---------- screens ----------
 
 async function start() {
   await api.onLocked(() => {
     if (document.querySelector(".app")) showLock(true);
+  });
+  await api.onAgentChanged(async () => {
+    if (!document.querySelector(".app")) return;
+    await loadStatus();
+    renderAgentBadge();
+    // Don't yank a half-filled form out from under the user.
+    if (view === "agent" && !document.activeElement?.closest("form")) void showAgent();
   });
   const status = await api.status();
   if (status.unlocked) await showApp();
@@ -38,6 +48,7 @@ async function start() {
 function showLock(exists: boolean) {
   stopCode();
   clearToasts();
+  view = "items";
   items = [];
   selectedId = null;
   query = "";
@@ -141,16 +152,53 @@ async function showApp() {
         h(
           "div",
           { class: "sidebar-foot" },
-          button({ label: "Lock", icon: Lock, onClick: () => void api.lock() }),
-          h("kbd", {}, "Ctrl L"),
+          h(
+            "button",
+            { type: "button", class: "list-item agent-nav", id: "agent-nav", onclick: () => void showAgent() },
+            h("span", { class: "agent-nav-icon" }, icon(Bot, 16)),
+            h("span", { class: "list-title" }, "Agent access"),
+            h("span", { class: "nav-badge", id: "agent-badge", hidden: true }),
+          ),
+          h(
+            "div",
+            { class: "lock-row" },
+            button({ label: "Lock", icon: Lock, onClick: () => void api.lock() }),
+            h("kbd", {}, "Ctrl L"),
+          ),
         ),
       ),
       h("main", { class: "pane", id: "pane" }),
     ),
   );
   await refreshList();
-  if (items.length) await select(items[0].id);
+  await loadStatus();
+  renderAgentBadge();
+  if (pendingCount()) await showAgent();
+  else if (items.length) await select(items[0].id);
   else renderEmpty();
+}
+
+function setView(v: "items" | "agent") {
+  view = v;
+  document.getElementById("agent-nav")?.setAttribute("aria-current", String(v === "agent"));
+}
+
+function renderAgentBadge() {
+  const badge = document.getElementById("agent-badge");
+  if (!badge) return;
+  const n = pendingCount();
+  badge.hidden = n === 0;
+  badge.textContent = String(n);
+  badge.setAttribute("aria-label", `${n} waiting for approval`);
+}
+
+async function showAgent() {
+  stopCode();
+  selectedId = null;
+  setView("agent");
+  renderList();
+  await renderAgentScreen({ pane: pane(), items, refresh: () => void showAgent() });
+  renderAgentBadge();
 }
 
 // ---------- list ----------
@@ -232,6 +280,7 @@ function moveFocus(e: KeyboardEvent) {
 
 async function select(id: string) {
   selectedId = id;
+  setView("items");
   renderList();
   try {
     showDetail(await api.getItem(id));
@@ -249,6 +298,7 @@ function pane() {
 function renderEmpty() {
   stopCode();
   selectedId = null;
+  setView("items");
   renderList();
   pane().replaceChildren(
     h(
@@ -423,6 +473,7 @@ async function remove(item: Item) {
 
 function showForm(item: Item | null) {
   stopCode();
+  setView("items");
   const field = (label: string, input: HTMLElement, hint?: string) =>
     h("label", { class: "field" }, h("span", {}, label), input, hint ? h("small", { class: "hint" }, hint) : null);
 

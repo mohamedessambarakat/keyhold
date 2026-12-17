@@ -27,6 +27,7 @@ pub enum Error {
     PasswordTooShort,
     WrongPasswordOrDamaged,
     Corrupt(String),
+    Invalid(String),
     Io(String),
 }
 
@@ -42,6 +43,7 @@ impl std::fmt::Display for Error {
                 write!(f, "Wrong master password, or the vault file is damaged.")
             }
             Error::Corrupt(why) => write!(f, "The vault file can't be read: {why}"),
+            Error::Invalid(why) => write!(f, "{why}"),
             Error::Io(why) => write!(f, "Couldn't access the vault file: {why}"),
         }
     }
@@ -77,6 +79,41 @@ impl std::fmt::Debug for Item {
 #[derive(Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct Contents {
     items: Vec<Item>,
+    /// Added after v1 shipped; older vaults simply have none.
+    #[serde(default)]
+    grants: Vec<Grant>,
+}
+
+/// How a credential is attached to an outgoing request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Zeroize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Auth {
+    /// `Authorization: Bearer <password>`
+    Bearer,
+    /// `Authorization: Basic base64(username:password)`
+    Basic,
+    /// `<name>: <password>`
+    Header { name: String },
+    /// `?<name>=<password>`
+    Query { name: String },
+}
+
+/// The user's approval for agents to use one login's password with one host.
+#[derive(Clone, Debug, Serialize, Deserialize, Zeroize)]
+#[serde(rename_all = "camelCase")]
+pub struct Grant {
+    pub id: String,
+    /// What agents call it, e.g. `github`.
+    pub name: String,
+    pub item_id: String,
+    /// The only host the password is ever sent to, e.g. `api.github.com`.
+    pub host: String,
+    pub auth: Auth,
+    pub created_at: u64,
+    /// Set when a response held part of the secret; agents can't use it until the user
+    /// resumes it, so leak checks can't be used to guess the secret piece by piece.
+    #[serde(default)]
+    pub paused: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -171,6 +208,12 @@ impl Vault {
         Ok(Vault { path: path.to_path_buf(), kdf: env.kdf, salt, key, contents })
     }
 
+    /// A fast-to-open vault for other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn create_for_tests(path: &Path) -> Vault {
+        Self::create_with_kdf(path, "test password 123", Kdf { m_kib: 8 * 1024, t: 1, p: 1 }).unwrap()
+    }
+
     pub fn items(&self) -> &[Item] {
         &self.contents.items
     }
@@ -200,17 +243,68 @@ impl Vault {
         Ok(())
     }
 
-    /// Removes the item and saves; returns it so the caller can offer Undo.
+    /// Removes the item and any agent access to it, then saves; returns the item so the
+    /// caller can offer Undo.
     pub fn remove(&mut self, id: &str) -> Result<Option<Item>, Error> {
         let Some(pos) = self.contents.items.iter().position(|i| i.id == id) else {
             return Ok(None);
         };
         let removed = self.contents.items.remove(pos);
+        let grants_before = self.contents.grants.clone();
+        self.contents.grants.retain(|g| g.item_id != id);
         if let Err(e) = self.save() {
             self.contents.items.insert(pos, removed);
+            self.contents.grants = grants_before;
             return Err(e);
         }
         Ok(Some(removed))
+    }
+
+    pub fn grants(&self) -> &[Grant] {
+        &self.contents.grants
+    }
+
+    pub fn grant_by_name(&self, name: &str) -> Option<&Grant> {
+        self.contents.grants.iter().find(|g| g.name == name)
+    }
+
+    /// Adds a grant; names are unique so agents can refer to them unambiguously.
+    pub fn add_grant(&mut self, grant: Grant) -> Result<(), Error> {
+        if self.grant_by_name(&grant.name).is_some() {
+            return Err(Error::Invalid(format!("Access named \"{}\" already exists.", grant.name)));
+        }
+        if self.item(&grant.item_id).is_none() {
+            return Err(Error::Invalid("That login no longer exists.".into()));
+        }
+        self.contents.grants.push(grant);
+        if let Err(e) = self.save() {
+            self.contents.grants.pop();
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn set_grant_paused(&mut self, id: &str, paused: bool) -> Result<(), Error> {
+        let Some(g) = self.contents.grants.iter_mut().find(|g| g.id == id) else { return Ok(()) };
+        let before = g.paused;
+        g.paused = paused;
+        if let Err(e) = self.save() {
+            if let Some(g) = self.contents.grants.iter_mut().find(|g| g.id == id) {
+                g.paused = before;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub fn remove_grant(&mut self, id: &str) -> Result<(), Error> {
+        let Some(pos) = self.contents.grants.iter().position(|g| g.id == id) else { return Ok(()) };
+        let removed = self.contents.grants.remove(pos);
+        if let Err(e) = self.save() {
+            self.contents.grants.insert(pos, removed);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Encrypts with a fresh nonce and replaces the file atomically, so a crash mid-save
@@ -387,6 +481,40 @@ mod tests {
         assert!(Vault::open(&path, PW).unwrap().items().is_empty());
         vault.upsert(removed).unwrap();
         assert_eq!(Vault::open(&path, PW).unwrap().item("a").unwrap().title, "GitHub");
+    }
+
+    fn grant(name: &str, item_id: &str) -> Grant {
+        Grant {
+            id: format!("g-{name}"),
+            name: name.into(),
+            item_id: item_id.into(),
+            host: "api.example.com".into(),
+            auth: Auth::Bearer,
+            created_at: 0,
+            paused: false,
+        }
+    }
+
+    #[test]
+    fn grants_persist_and_names_are_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut vault) = new_vault(&dir);
+        vault.upsert(login("a")).unwrap();
+        vault.add_grant(grant("example", "a")).unwrap();
+        assert!(vault.add_grant(grant("example", "a")).is_err());
+        assert!(vault.add_grant(grant("other", "missing-item")).is_err());
+        let reopened = Vault::open(&path, PW).unwrap();
+        assert_eq!(reopened.grant_by_name("example").unwrap().host, "api.example.com");
+    }
+
+    #[test]
+    fn deleting_a_login_removes_its_agent_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut vault) = new_vault(&dir);
+        vault.upsert(login("a")).unwrap();
+        vault.add_grant(grant("example", "a")).unwrap();
+        vault.remove("a").unwrap();
+        assert!(Vault::open(&path, PW).unwrap().grants().is_empty());
     }
 
     #[test]

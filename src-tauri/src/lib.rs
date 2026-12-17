@@ -1,8 +1,12 @@
+mod agent;
+mod agent_commands;
+mod connect;
+mod idle;
 mod totp;
 mod vault;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -15,16 +19,17 @@ use vault::{Item, Vault};
 const AUTO_LOCK_AFTER: Duration = Duration::from_secs(5 * 60);
 const CLIPBOARD_CLEAR_AFTER: Duration = Duration::from_secs(30);
 
-struct AppState {
+pub(crate) struct AppState {
     path: PathBuf,
-    vault: Mutex<Option<Vault>>,
+    /// Shared with the agent server, which reads approved credentials from it.
+    pub(crate) vault: Arc<Mutex<Option<Vault>>>,
     last_activity: Mutex<Instant>,
     /// What Keyhold last put on the clipboard and a counter per copy, so a timer only
     /// ever clears its own copy, never a newer one or something the user copied.
     copied: Mutex<(u64, Option<Zeroizing<String>>)>,
 }
 
-type CmdResult<T> = Result<T, String>;
+pub(crate) type CmdResult<T> = Result<T, String>;
 
 impl AppState {
     fn touch(&self) {
@@ -32,7 +37,7 @@ impl AppState {
     }
 
     /// Runs `f` on the unlocked vault and counts as activity.
-    fn with_vault<T>(&self, f: impl FnOnce(&mut Vault) -> CmdResult<T>) -> CmdResult<T> {
+    pub(crate) fn with_vault<T>(&self, f: impl FnOnce(&mut Vault) -> CmdResult<T>) -> CmdResult<T> {
         self.touch();
         let mut guard = self.vault.lock().unwrap();
         let vault = guard.as_mut().ok_or("The vault is locked.")?;
@@ -70,7 +75,7 @@ struct ItemInput {
     notes: String,
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -268,7 +273,11 @@ fn spawn_auto_lock(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(5));
         let state = app.state::<AppState>();
-        let idle = state.last_activity.lock().unwrap().elapsed();
+        // Whole-computer idle time when the OS offers it, so working in other apps (say, next
+        // to an agent) keeps the vault open and walking away locks it. Keyhold's own window
+        // activity is the fallback.
+        let in_app = state.last_activity.lock().unwrap().elapsed();
+        let idle = idle::system_idle().map_or(in_app, |sys| sys.min(in_app));
         if idle >= AUTO_LOCK_AFTER && state.vault.lock().unwrap().is_some() {
             lock_now(&app, &state);
         }
@@ -288,11 +297,18 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             let path = app.path().app_data_dir()?.join("vault.keyhold");
-            app.manage(AppState {
+            let state = AppState {
                 path,
-                vault: Mutex::new(None),
+                vault: Arc::new(Mutex::new(None)),
                 last_activity: Mutex::new(Instant::now()),
                 copied: Mutex::new((0, None)),
+            };
+            let runtime = agent_commands::AgentRuntime::new(app.handle(), &state)?;
+            app.manage(state);
+            app.manage(runtime);
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                handle.state::<agent_commands::AgentRuntime>().resume().await;
             });
             spawn_auto_lock(app.handle().clone());
             Ok(())
@@ -309,7 +325,19 @@ pub fn run() {
             restore_item,
             totp_code,
             copy_field,
-            activity
+            activity,
+            agent_commands::agent_status,
+            agent_commands::agent_set_enabled,
+            agent_commands::agent_connect,
+            agent_commands::agent_disconnect,
+            agent_commands::agent_copy_snippet,
+            agent_commands::agent_list_agents,
+            agent_commands::agent_reset_token,
+            agent_commands::agent_approve,
+            agent_commands::agent_deny,
+            agent_commands::agent_remove_grant,
+            agent_commands::agent_resume_grant,
+            agent_commands::agent_preset
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
