@@ -4,6 +4,7 @@ mod browser;
 mod connect;
 mod generator;
 mod idle;
+mod import;
 mod settings_commands;
 mod totp;
 mod vault;
@@ -188,7 +189,7 @@ fn get_item(id: String, state: State<AppState>) -> CmdResult<Item> {
 }
 
 /// The one gate every item passes before it is written, whichever command it came from.
-fn validated(mut item: Item) -> CmdResult<Item> {
+pub(crate) fn validated(mut item: Item) -> CmdResult<Item> {
     item.title = item.title.trim().into();
     item.username = item.username.trim().into();
     item.url = item.url.trim().into();
@@ -474,6 +475,8 @@ pub fn run() {
             settings_commands::change_master_password,
             settings_commands::export_backup,
             settings_commands::export_csv,
+            settings_commands::import_csv,
+            settings_commands::undo_import,
             settings_commands::check_update,
             settings_commands::install_update,
             agent_commands::agent_preset,

@@ -130,6 +130,13 @@ export interface Preset {
   keyHint: string;
 }
 
+export interface ImportResult {
+  ids: string[];
+  duplicates: number;
+  skipped: number;
+  file: string;
+}
+
 export interface ApproveInput {
   requestId: string | null;
   name: string;
@@ -174,6 +181,8 @@ export const api = {
   checkUpdate: () => invoke<{ current: string; available: string | null; notes: string | null }>("check_update"),
   installUpdate: () => invoke<void>("install_update"),
   exportCsv: (password: string) => invoke<string | null>("export_csv", { password }),
+  importCsv: () => invoke<ImportResult | null>("import_csv"),
+  undoImport: (ids: string[]) => invoke<number>("undo_import", { ids }),
   onAgentChanged: (fn: () => void) => listen("agent-changed", fn),
   onLocked: (fn: () => void) => listen("locked", fn),
 };

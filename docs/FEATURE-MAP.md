@@ -15,6 +15,7 @@
 | Delete login | Login details | Trash button; Undo in the toast |
 | Settings | Right pane | Gear button next to Lock in the sidebar footer |
 | Change master password | Settings → Master password | Current password, then the new one twice |
+| Import from another password manager | Settings → Import, or the link on the empty screen | Import CSV…, pick a Bitwarden, 1Password, LastPass, Chrome, Edge or Firefox export; duplicates skipped; Undo in the toast |
 | Encrypted backup | Settings → Export | Save encrypted backup; pick where in the Save dialog |
 | CSV export | Settings → Export | Export as CSV (unencrypted), then your master password |
 | Let agents use this | New / edit login → switch under Website | On by default for recognized API keys; for website passwords it lets agents log in through Keyhold |

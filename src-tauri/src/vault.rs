@@ -249,6 +249,37 @@ impl Vault {
         Ok(())
     }
 
+    /// Adds many items with one save (an import). All or nothing: on a failed save memory
+    /// is rolled back.
+    pub fn add_many(&mut self, items: Vec<Item>) -> Result<(), Error> {
+        let before = self.contents.items.len();
+        self.contents.items.extend(items);
+        if let Err(e) = self.save() {
+            self.contents.items.truncate(before);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Removes these items and any agent access to them with one save (undoing an import).
+    /// Returns how many were removed.
+    pub fn remove_many(&mut self, ids: &[String]) -> Result<usize, Error> {
+        let items_before = self.contents.items.clone();
+        let grants_before = self.contents.grants.clone();
+        self.contents.items.retain(|i| !ids.contains(&i.id));
+        self.contents.grants.retain(|g| !ids.contains(&g.item_id));
+        let removed = items_before.len() - self.contents.items.len();
+        if removed == 0 {
+            return Ok(0);
+        }
+        if let Err(e) = self.save() {
+            self.contents.items = items_before;
+            self.contents.grants = grants_before;
+            return Err(e);
+        }
+        Ok(removed)
+    }
+
     /// Removes the item and any agent access to it, then saves; returns the item so the
     /// caller can offer Undo.
     pub fn remove(&mut self, id: &str) -> Result<Option<Item>, Error> {
@@ -598,6 +629,40 @@ mod tests {
         let reopened = Vault::open(&path, PW).unwrap();
         assert_eq!(reopened.items().len(), 1);
         assert_eq!(reopened.item("a").unwrap().password, "s3cret-pass");
+    }
+
+    #[test]
+    fn add_many_and_remove_many_save_once_and_survive_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut vault) = new_vault(&dir);
+        vault.upsert(login("keep")).unwrap();
+        vault.add_many(vec![login("x"), login("y")]).unwrap();
+        drop(vault);
+        let mut vault = Vault::open(&path, PW).unwrap();
+        assert_eq!(vault.items().len(), 3);
+        assert_eq!(vault.remove_many(&["x".into(), "y".into(), "gone".into()]).unwrap(), 2);
+        drop(vault);
+        let vault = Vault::open(&path, PW).unwrap();
+        assert_eq!(vault.items().iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["keep"]);
+    }
+
+    #[test]
+    fn export_csv_imports_back_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, mut vault) = new_vault(&dir);
+        let mut tricky = login("t");
+        tricky.title = "Quote \"and\", comma".into();
+        tricky.notes = "two\nlines".into();
+        tricky.totp = "JBSWY3DPEHPK3PXP".into();
+        vault.add_many(vec![login("a"), tricky]).unwrap();
+        let back = crate::import::logins_from_csv(&vault.export_csv()).unwrap();
+        assert_eq!(back.skipped, 0);
+        for (orig, got) in vault.items().iter().zip(&back.items) {
+            assert_eq!(
+                (&orig.title, &orig.username, &orig.password, &orig.url, &orig.totp, &orig.notes),
+                (&got.title, &got.username, &got.password, &got.url, &got.totp, &got.notes)
+            );
+        }
     }
 
     #[test]

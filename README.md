@@ -41,6 +41,7 @@ Keyhold checks for a new version when it starts. When one is available, an **Upd
 
 The gear next to **Lock** opens Settings:
 - **Change master password.** Re-encrypts the vault under the new password. Backups you saved earlier keep opening with the old one.
+- **Import.** Reads a CSV export from Bitwarden, 1Password, LastPass, Chrome, Edge or Firefox. Logins already in Keyhold are skipped, and the toast offers Undo. Imported logins aren't shared with agents. Delete the CSV afterwards.
 - **Encrypted backup.** Saves a copy of the vault wherever you choose. It opens with your master password.
 - **Export as CSV.** Every login in plain text, in Bitwarden's format, for moving to another password manager. It asks for your master password first. Delete the file after importing it.
 

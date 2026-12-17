@@ -203,7 +203,7 @@ input:focus-visible, textarea:focus-visible { outline: none; border-color: var(-
   text-align: center; padding: 32px; animation: rise var(--dur) var(--ease);
 }
 .empty p { max-width: 340px; }
-.empty .btn { margin-top: 8px; }
+.empty-actions { display: grid; justify-items: center; gap: 4px; margin-top: 8px; }
 
 /* ---------- toasts ---------- */
 #toasts {

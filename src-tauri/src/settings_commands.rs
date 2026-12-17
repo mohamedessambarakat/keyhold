@@ -1,4 +1,4 @@
-//! Settings screen: change the master password and export the vault.
+//! Settings screen: change the master password, import, and export the vault.
 
 use std::path::PathBuf;
 
@@ -91,6 +91,75 @@ pub async fn export_csv(password: String, app: AppHandle) -> CmdResult<Option<St
         let csv = state.with_vault(|v| Ok(v.export_csv()))?;
         crate::connect::write_private(&dest, csv.as_bytes())?;
         Ok(Some(dest.display().to_string()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportResult {
+    /// Ids of the new logins, so the import can be undone.
+    ids: Vec<String>,
+    /// Already in Keyhold (same site, username and password), or twice in the file.
+    duplicates: usize,
+    /// Rows that aren't logins or have nothing to save.
+    skipped: usize,
+    file: String,
+}
+
+/// Imports logins from another password manager's CSV export. `None` means the user
+/// cancelled the file picker. Imported logins are never shared with agents.
+#[tauri::command]
+pub async fn import_csv(app: AppHandle) -> CmdResult<Option<ImportResult>> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = app.dialog().file();
+        if let Some(w) = app.get_webview_window("main") {
+            dialog = dialog.set_parent(&w);
+        }
+        let Some(path) = dialog
+            .set_title("Import logins from a CSV export")
+            .add_filter("CSV", &["csv"])
+            .blocking_pick_file()
+            .and_then(|p| p.as_path().map(|p| p.to_path_buf()))
+        else {
+            return Ok(None);
+        };
+        let bytes = Zeroizing::new(std::fs::read(&path).map_err(|e| format!("Couldn't read {}: {e}", path.display()))?);
+        let text = std::str::from_utf8(&bytes).map_err(|_| "That file isn't a text CSV export. Export a CSV from your password manager and pick that.".to_string())?;
+        let parsed = crate::import::logins_from_csv(text)?;
+        let state = app.state::<AppState>();
+        let mut skipped = parsed.skipped;
+        let mut duplicates = 0;
+        let ids = state.with_vault(|v| {
+            let mut fresh: Vec<crate::vault::Item> = Vec::new();
+            for item in parsed.items {
+                let Ok(item) = crate::validated(item) else {
+                    skipped += 1;
+                    continue;
+                };
+                let seen = v.items().iter().chain(fresh.iter()).any(|i| crate::import::same_login(i, &item));
+                if seen {
+                    duplicates += 1;
+                } else {
+                    fresh.push(item);
+                }
+            }
+            let ids = fresh.iter().map(|i| i.id.clone()).collect();
+            v.add_many(fresh).map_err(|e| e.to_string())?;
+            Ok(ids)
+        })?;
+        Ok(Some(ImportResult { ids, duplicates, skipped, file: path.display().to_string() }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Undoes an import: removes the logins it added.
+#[tauri::command]
+pub async fn undo_import(ids: Vec<String>, app: AppHandle) -> CmdResult<usize> {
+    tauri::async_runtime::spawn_blocking(move || {
+        app.state::<AppState>().with_vault(|v| v.remove_many(&ids).map_err(|e| e.to_string()))
     })
     .await
     .map_err(|e| e.to_string())?

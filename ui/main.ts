@@ -245,7 +245,7 @@ function showSettings() {
   selectedId = null;
   setView("settings");
   renderList();
-  renderSettings(pane());
+  renderSettings(pane(), refreshList);
 }
 
 function renderAgentBadge() {
@@ -376,7 +376,18 @@ function renderEmpty() {
         { class: "muted" },
         "Save a login with its password and 2FA key, and Keyhold keeps the codes ready to copy.",
       ),
-      button({ label: "Add your first login", icon: Plus, variant: "primary", onClick: () => showForm(null) }),
+      h(
+        "div",
+        { class: "empty-actions" },
+        button({ label: "Add your first login", icon: Plus, variant: "primary", onClick: () => showForm(null) }),
+        button({
+          label: "Import from another password manager",
+          onClick: () => {
+            showSettings();
+            document.getElementById("import")?.scrollIntoView({ block: "center" });
+          },
+        }),
+      ),
     ),
   );
 }
