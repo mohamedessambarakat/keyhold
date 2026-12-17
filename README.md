@@ -2,15 +2,22 @@
 
 A minimal local password manager with built-in 2FA codes. Desktop app for Windows and macOS (Tauri 2). By essam.
 
+<p>
+  <a href="https://github.com/mohamedessambarakat/keyhold/releases/latest/download/Keyhold-Windows-Setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download_for-Windows-3ddc97?style=for-the-badge&logo=windows&logoColor=white&labelColor=17191b"></a>
+  &nbsp;
+  <a href="https://github.com/mohamedessambarakat/keyhold/releases/latest/download/Keyhold-macOS.dmg"><img alt="Download for macOS" src="https://img.shields.io/badge/Download_for-macOS-3ddc97?style=for-the-badge&logo=apple&logoColor=white&labelColor=17191b"></a>
+</p>
+
+
 > **Early personal project.** Keyhold has not had an independent security audit. See [SECURITY.md](SECURITY.md), and keep a backup of your vault.
 
 ## Install
 
-Download the installer from the [latest release](https://github.com/mohamedessambarakat/keyhold/releases/latest).
+Use the download buttons above, or pick a file from the [latest release](https://github.com/mohamedessambarakat/keyhold/releases/latest).
 
-**Windows:** run `Keyhold_x.y.z_x64-setup.exe`. The installer isn't code-signed, so Windows SmartScreen may say it "protected your PC". Click **More info**, then **Run anyway**.
+**Windows:** run `Keyhold-Windows-Setup.exe`. The installer isn't code-signed, so Windows SmartScreen may say it "protected your PC". Click **More info**, then **Run anyway**.
 
-**macOS** (Apple silicon and Intel): open `Keyhold_x.y.z_universal.dmg` and drag Keyhold to Applications. The app isn't notarized by Apple, so the first launch is blocked. Right-click Keyhold in Applications, choose **Open**, then **Open** again. If macOS says the app is damaged, run this once in Terminal, then open it normally:
+**macOS** (Apple silicon and Intel): open `Keyhold-macOS.dmg` and drag Keyhold to Applications. The app isn't notarized by Apple, so the first launch is blocked. Right-click Keyhold in Applications, choose **Open**, then **Open** again. If macOS says the app is damaged, run this once in Terminal, then open it normally:
 
 ```
 xattr -dr com.apple.quarantine /Applications/Keyhold.app
