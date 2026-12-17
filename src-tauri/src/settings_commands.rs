@@ -165,6 +165,20 @@ pub async fn undo_import(ids: Vec<String>, app: AppHandle) -> CmdResult<usize> {
     .map_err(|e| e.to_string())?
 }
 
+/// What went wrong with an update, in words that say what to do next.
+fn update_error(e: &tauri_plugin_updater::Error, doing: &str) -> String {
+    use tauri_plugin_updater::Error as E;
+    match e {
+        E::ReleaseNotFound | E::Reqwest(_) | E::Network(_) => {
+            format!("Couldn't reach the update server to {doing}. Check your internet connection, then try again.")
+        }
+        E::Minisign(_) | E::SignatureUtf8(_) => {
+            "The update's signature didn't match Keyhold's, so it wasn't installed. Your current version is unchanged.".into()
+        }
+        other => format!("Couldn't {doing} ({other})."),
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateInfo {
@@ -183,7 +197,7 @@ pub async fn check_update(app: AppHandle) -> CmdResult<UpdateInfo> {
         .map_err(|e| e.to_string())?
         .check()
         .await
-        .map_err(|e| format!("Couldn't check for updates: {e}"))?;
+        .map_err(|e| update_error(&e, "check for updates"))?;
     Ok(UpdateInfo {
         current,
         available: update.as_ref().map(|u| u.version.clone()),
@@ -207,14 +221,14 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
         .map_err(|e| e.to_string())?
         .check()
         .await
-        .map_err(|e| format!("Couldn't check for updates: {e}"))?
+        .map_err(|e| update_error(&e, "check for updates"))?
         .ok_or("Keyhold is already up to date.")?;
     // The plugin verifies the download against the public key in tauri.conf.json before
     // installing, so a tampered file is refused.
     update
         .download_and_install(|_, _| {}, || {})
         .await
-        .map_err(|e| format!("Couldn't install the update: {e}"))?;
+        .map_err(|e| update_error(&e, "install the update"))?;
     // macOS returns here: lock first so nothing decrypted outlives the restart.
     crate::lock_now(&app, &app.state::<AppState>());
     app.restart();
@@ -222,6 +236,16 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn update_errors_say_what_to_do() {
+        use tauri_plugin_updater::Error as E;
+        let offline = super::update_error(&E::ReleaseNotFound, "check for updates");
+        assert!(offline.starts_with("Couldn't reach the update server to check for updates."), "{offline}");
+        assert!(!offline.contains("JSON"));
+        let sig = super::update_error(&E::SignatureUtf8("x".into()), "install the update");
+        assert!(sig.contains("signature didn't match"), "{sig}");
+    }
+
     #[test]
     fn civil_date_matches_known_dates() {
         assert_eq!(super::civil_date(0), "1970-01-01");
