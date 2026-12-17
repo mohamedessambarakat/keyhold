@@ -2,7 +2,23 @@
 
 A minimal local password manager with built-in 2FA codes. Desktop app for Windows and macOS (Tauri 2). By essam.
 
-## Use it
+> **Early personal project.** Keyhold has not had an independent security audit. See [SECURITY.md](SECURITY.md), and keep a backup of your vault.
+
+## Install
+
+Download the installer from the [latest release](https://github.com/mohamedessambarakat/keyhold/releases/latest).
+
+**Windows:** run `Keyhold_x.y.z_x64-setup.exe`. The installer isn't code-signed, so Windows SmartScreen may say it "protected your PC". Click **More info**, then **Run anyway**.
+
+**macOS** (Apple silicon and Intel): open `Keyhold_x.y.z_universal.dmg` and drag Keyhold to Applications. The app isn't notarized by Apple, so the first launch is blocked. Right-click Keyhold in Applications, choose **Open**, then **Open** again. If macOS says the app is damaged, run this once in Terminal, then open it normally:
+
+```
+xattr -dr com.apple.quarantine /Applications/Keyhold.app
+```
+
+## Build from source
+
+Needs Node 24+ and Rust (stable).
 
 ```
 npm install
@@ -44,6 +60,7 @@ What it does not protect against:
 | `src-tauri/` | The desktop app in Rust. `src/vault.rs` is the encrypted file, `src/totp.rs` the 2FA codes, `src/agent.rs` the agent server, `src/connect.rs` the agent configs, `src/lib.rs` and `src/agent_commands.rs` the commands the screens call |
 | `assets/` | Source artwork (the app icon) |
 | `docs/` | Feature map and other docs |
+| `.github/` | Automatic checks (tests and lint on Windows and macOS) |
 
 ## Checks
 
@@ -51,3 +68,7 @@ What it does not protect against:
 cd src-tauri && cargo test && cargo clippy --all-targets -- -D warnings
 npm run build
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
