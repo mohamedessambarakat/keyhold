@@ -2,6 +2,7 @@ mod agent;
 mod agent_commands;
 mod browser;
 mod connect;
+mod generator;
 mod idle;
 mod settings_commands;
 mod totp;
@@ -273,6 +274,12 @@ async fn save_item(input: ItemInput, app: AppHandle) -> CmdResult<SaveResult> {
     Ok(SaveResult { id, shared_as, agent_access_turned_on })
 }
 
+/// A new random password for the login form. Memory only until the user saves it.
+#[tauri::command]
+fn generate_password(length: usize, symbols: bool) -> CmdResult<String> {
+    generator::generate(length, symbols).map(|p| p.to_string())
+}
+
 /// What Keyhold makes of a secret as it's typed, for the login form's agent switch.
 #[tauri::command]
 fn detect_service(password: String, url: String) -> agent::Detection {
@@ -450,6 +457,7 @@ pub fn run() {
             copy_field,
             activity,
             detect_service,
+            generate_password,
             item_sharing,
             agent_commands::agent_status,
             agent_commands::agent_set_enabled,

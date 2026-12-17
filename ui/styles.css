@@ -70,7 +70,7 @@ kbd {
 
 /* ---------- fields ---------- */
 .field { display: grid; gap: 6px; }
-.field > span { font-size: 13px; color: var(--muted); font-weight: 500; }
+.field > span, .field > label { font-size: 13px; color: var(--muted); font-weight: 500; }
 .hint { color: var(--muted); font-size: 12px; }
 input, textarea {
   width: 100%; height: 36px; padding: 0 10px; border-radius: var(--radius-sm);
@@ -128,7 +128,8 @@ input:focus-visible, textarea:focus-visible { outline: none; border-color: var(-
 }
 .list-item:hover { background: var(--surface-2); }
 .list-item[aria-current="true"] { background: #24282b; }
-.list-text { display: grid; min-width: 0; flex: 1; }
+/* Two lines tall even with no subtitle, so a lone title sits centred and rows line up. */
+.list-text { display: grid; align-content: center; min-height: calc(1.5em + 12.5px * 1.5); min-width: 0; flex: 1; }
 .list-title, .list-sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list-title { font-weight: 500; }
 .list-sub { color: var(--muted); font-size: 12.5px; }
@@ -359,3 +360,8 @@ select:focus-visible { outline: none; border-color: var(--accent); }
   font-size: 13px;
 }
 .draft-note > span { flex: 1; min-width: 12em; color: var(--text); }
+.gen-options { display: flex; align-items: center; gap: 16px; font-size: 13px; color: var(--muted); }
+.gen-options[hidden] { display: none; }
+.gen-option { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.gen-option input[type="checkbox"] { accent-color: var(--accent); width: 15px; height: 15px; margin: 0; }
+.gen-length { width: 64px; height: 30px; min-height: 0; padding: 0 8px; font-variant-numeric: tabular-nums; }

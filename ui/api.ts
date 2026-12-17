@@ -147,6 +147,7 @@ export const api = {
   getItem: (id: string) => invoke<Item>("get_item", { id }),
   saveItem: (input: ItemInput) => invoke<SaveResult>("save_item", { input }),
   detectService: (password: string, url: string) => invoke<Detection>("detect_service", { password, url }),
+  generatePassword: (length: number, symbols: boolean) => invoke<string>("generate_password", { length, symbols }),
   itemSharing: (id: string) => invoke<Sharing | null>("item_sharing", { id }),
   deleteItem: (id: string) => invoke<void>("delete_item", { id }),
   restoreItem: (item: Item) => invoke<void>("restore_item", { item }),

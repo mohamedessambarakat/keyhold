@@ -5,6 +5,7 @@ import {
   Bot,
   Settings,
   Copy,
+  Dices,
   Eye,
   EyeOff,
   KeyRound,
@@ -323,7 +324,7 @@ function renderList() {
             "span",
             { class: "list-text" },
             h("span", { class: "list-title" }, i.title),
-            h("span", { class: "list-sub" }, i.username || i.url || "\u00a0"),
+            i.username || i.url ? h("span", { class: "list-sub" }, i.username || i.url) : null,
           ),
           i.hasTotp ? h("span", { class: "list-badge", title: "Has 2FA code" }, icon(ShieldCheck, 14)) : null,
         ),
@@ -589,15 +590,46 @@ function showForm(item: Item | null) {
 
   const title = h("input", { value: start.title, required: true, autocomplete: "off" });
   const username = h("input", { value: start.username, autocomplete: "off", spellcheck: "false" });
-  const password = h("input", { type: "password", value: start.password, autocomplete: "off", class: "mono" });
+  const password = h("input", { type: "password", id: "f-password", value: start.password, autocomplete: "off", class: "mono" });
   const reveal = button({ label: "Show password", icon: Eye, iconOnly: true });
-  reveal.addEventListener("click", () => {
-    const show = password.type === "password";
+  const setRevealed = (show: boolean) => {
     password.type = show ? "text" : "password";
     reveal.replaceChildren(icon(show ? EyeOff : Eye));
     reveal.setAttribute("aria-label", show ? "Hide password" : "Show password");
     reveal.title = show ? "Hide password" : "Show password";
+  };
+  reveal.addEventListener("click", () => setRevealed(password.type === "password"));
+
+  // Generate: fills in a new random password and shows it, with length and symbols to
+  // adjust (remembered for next time; they aren't secret).
+  const prefs = generatorPrefs();
+  const genLength = h("input", {
+    type: "number", min: 8, max: 128, value: prefs.length, class: "gen-length", "aria-label": "Password length",
   });
+  const genSymbols = h("input", { type: "checkbox", checked: prefs.symbols });
+  const genOptions = h(
+    "div",
+    { class: "gen-options", hidden: true },
+    h("label", { class: "gen-option" }, h("span", {}, "Length"), genLength),
+    h("label", { class: "gen-option" }, genSymbols, h("span", {}, "Symbols")),
+  );
+  const generate = async () => {
+    const length = Math.min(128, Math.max(8, Math.round(Number(genLength.value)) || 20));
+    genLength.value = String(length);
+    saveGeneratorPrefs({ length, symbols: genSymbols.checked });
+    try {
+      password.value = await api.generatePassword(length, genSymbols.checked);
+    } catch (err) {
+      return toast(errorText(err), { tone: "error" });
+    }
+    setRevealed(true);
+    genOptions.hidden = false;
+    // Same path as typing: agent detection and the unsaved-changes draft both follow.
+    password.dispatchEvent(new Event("input", { bubbles: true }));
+  };
+  const genButton = button({ label: "Generate a password", icon: Dices, iconOnly: true, onClick: () => void generate() });
+  genLength.addEventListener("change", () => void generate());
+  genSymbols.addEventListener("change", () => void generate());
   const url = h("input", { value: start.url, autocomplete: "off", spellcheck: "false", placeholder: "github.com" });
   const totp = h("input", { value: start.totp, autocomplete: "off", spellcheck: "false", class: "mono" });
   const notes = h("textarea", { rows: 4 });
@@ -728,10 +760,11 @@ function showForm(item: Item | null) {
     field("Name", title),
     field("Username or email", username),
     h(
-      "label",
+      "div",
       { class: "field" },
-      h("span", {}, "Password"),
-      h("div", { class: "input-with-action" }, password, reveal),
+      h("label", { for: "f-password" }, "Password"),
+      h("div", { class: "input-with-action" }, password, reveal, genButton),
+      genOptions,
     ),
     field("Website", url),
     shareBox,
@@ -800,6 +833,28 @@ function showForm(item: Item | null) {
   pane().replaceChildren(form);
   openForm = { key, dirty };
   title.focus();
+}
+
+interface GeneratorPrefs {
+  length: number;
+  symbols: boolean;
+}
+const GEN_KEY = "keyhold.generator";
+
+function generatorPrefs(): GeneratorPrefs {
+  try {
+    const p = JSON.parse(localStorage.getItem(GEN_KEY) ?? "{}") as Partial<GeneratorPrefs>;
+    return {
+      length: typeof p.length === "number" ? p.length : 20,
+      symbols: typeof p.symbols === "boolean" ? p.symbols : true,
+    };
+  } catch {
+    return { length: 20, symbols: true };
+  }
+}
+
+function saveGeneratorPrefs(p: GeneratorPrefs) {
+  localStorage.setItem(GEN_KEY, JSON.stringify(p));
 }
 
 // ---------- keyboard, activity ----------

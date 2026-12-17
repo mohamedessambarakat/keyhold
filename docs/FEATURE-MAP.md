@@ -10,6 +10,7 @@
 | One-time code (2FA) | Login details | Shown live when the login has a 2FA setup key |
 | Copy username / password / code | Login details | Copy buttons; clears after 30 s |
 | New login | Right pane | `+` in the sidebar or Ctrl+N |
+| Generate a password | New / edit login → dice button next to Password | Length and Symbols appear after the first one; remembered for next time |
 | Edit login | Right pane | Edit in login details; Esc or leaving keeps unsaved changes as a draft until you lock, Cancel discards them |
 | Delete login | Login details | Trash button; Undo in the toast |
 | Settings | Right pane | Gear button next to Lock in the sidebar footer |
