@@ -28,6 +28,22 @@ let query = "";
 let codeTimer: number | undefined;
 let view: "items" | "agent" | "settings" = "items";
 
+/** What the login form holds, so leaving it never loses what was typed. */
+interface Draft {
+  title: string;
+  username: string;
+  password: string;
+  url: string;
+  totp: string;
+  notes: string;
+}
+const NEW = "new";
+/** Unsaved form contents per login id (or NEW). Memory only and cleared on lock:
+ * drafts hold secrets, so they never go to disk. */
+const drafts = new Map<string, Draft>();
+/** The form on screen, if any: its draft key and whether it differs from what's saved. */
+let openForm: { key: string; dirty: () => boolean } | null = null;
+
 // ---------- screens ----------
 
 async function start() {
@@ -52,6 +68,8 @@ function showLock(exists: boolean) {
   clearToasts();
   renderFillPrompts(null);
   view = "items";
+  drafts.clear();
+  openForm = null;
   items = [];
   selectedId = null;
   query = "";
@@ -204,6 +222,15 @@ async function showApp() {
 }
 
 function setView(v: "items" | "agent" | "settings") {
+  // Every screen change goes through here, so this is where leaving the form is noticed.
+  if (openForm?.dirty()) {
+    toast(
+      openForm.key === NEW
+        ? "Kept your new login as a draft. Press + to finish it."
+        : "Kept your unsaved changes. Open the login to finish them.",
+    );
+  }
+  openForm = null;
   view = v;
   document.getElementById("agent-nav")?.setAttribute("aria-current", String(v === "agent"));
   document.getElementById("settings-nav")?.setAttribute("aria-current", String(v === "settings"));
@@ -438,6 +465,8 @@ function showDetail(item: Item) {
           : h("span", {}, "Can use it as ", h("span", { class: "mono grant-name" }, s.name), h("span", { class: "muted" }, ` · only with ${s.host}`)),
     );
     agentRow.hidden = false;
+  }).catch(() => {
+    // Locked meanwhile: the lock screen replaces this view anyway.
   });
 
   pane().replaceChildren(
@@ -467,6 +496,21 @@ function showDetail(item: Item) {
           }),
         ),
       ),
+      drafts.has(item.id)
+        ? h(
+            "div",
+            { class: "draft-note", role: "status" },
+            h("span", {}, "You have unsaved changes to this login."),
+            button({ label: "Continue editing", icon: Pencil, variant: "primary", onClick: () => showForm(item) }),
+            button({
+              label: "Discard",
+              onClick: () => {
+                drafts.delete(item.id);
+                showDetail(item);
+              },
+            }),
+          )
+        : null,
       rows.length
         ? h("section", { class: "card" }, ...rows)
         : h("p", { class: "muted" }, "Nothing saved for this login yet."),
@@ -522,13 +566,27 @@ async function remove(item: Item) {
 
 function showForm(item: Item | null) {
   stopCode();
+  const key = item?.id ?? NEW;
+  // Reopening the same form isn't leaving it.
+  if (openForm?.key === key) openForm = null;
   setView("items");
   const field = (label: string, input: HTMLElement, hint?: string) =>
     h("label", { class: "field" }, h("span", {}, label), input, hint ? h("small", { class: "hint" }, hint) : null);
 
-  const title = h("input", { value: item?.title ?? "", required: true, autocomplete: "off" });
-  const username = h("input", { value: item?.username ?? "", autocomplete: "off", spellcheck: "false" });
-  const password = h("input", { type: "password", value: item?.password ?? "", autocomplete: "off", class: "mono" });
+  const saved: Draft = {
+    title: item?.title ?? "",
+    username: item?.username ?? "",
+    password: item?.password ?? "",
+    url: item?.url ?? "",
+    totp: item?.totp ?? "",
+    notes: item?.notes ?? "",
+  };
+  const draft = drafts.get(key);
+  const start = draft ?? saved;
+
+  const title = h("input", { value: start.title, required: true, autocomplete: "off" });
+  const username = h("input", { value: start.username, autocomplete: "off", spellcheck: "false" });
+  const password = h("input", { type: "password", value: start.password, autocomplete: "off", class: "mono" });
   const reveal = button({ label: "Show password", icon: Eye, iconOnly: true });
   reveal.addEventListener("click", () => {
     const show = password.type === "password";
@@ -537,10 +595,21 @@ function showForm(item: Item | null) {
     reveal.setAttribute("aria-label", show ? "Hide password" : "Show password");
     reveal.title = show ? "Hide password" : "Show password";
   });
-  const url = h("input", { value: item?.url ?? "", autocomplete: "off", spellcheck: "false", placeholder: "github.com" });
-  const totp = h("input", { value: item?.totp ?? "", autocomplete: "off", spellcheck: "false", class: "mono" });
+  const url = h("input", { value: start.url, autocomplete: "off", spellcheck: "false", placeholder: "github.com" });
+  const totp = h("input", { value: start.totp, autocomplete: "off", spellcheck: "false", class: "mono" });
   const notes = h("textarea", { rows: 4 });
-  notes.value = item?.notes ?? "";
+  notes.value = start.notes;
+
+  const current = (): Draft => ({
+    title: title.value,
+    username: username.value,
+    password: password.value,
+    url: url.value,
+    totp: totp.value,
+    notes: notes.value,
+  });
+  const dirty = () => (Object.keys(saved) as (keyof Draft)[]).some((k) => current()[k] !== saved[k]);
+  const discard = () => drafts.delete(key);
 
   // "Let agents use this": Keyhold works out the service from the key itself, so saving
   // a recognized API key is all it takes. Only a recognized service can be shared.
@@ -615,7 +684,7 @@ function showForm(item: Item | null) {
       // The switch reflects only access it made itself; approvals made by hand stay as they are.
       setShare(!!s?.auto);
       detect();
-    });
+    }).catch(() => detect());
   } else {
     detect();
   }
@@ -623,13 +692,36 @@ function showForm(item: Item | null) {
   const error = h("p", { class: "form-error", role: "alert" });
   const save = button({ label: item ? "Save changes" : "Save login", variant: "primary", type: "submit" });
 
-  const cancel = () =>
+  const leave = () =>
     item ? select(item.id) : items.length ? select(items[0].id) : renderEmpty();
+  // Cancel throws the changes away on purpose; every other way out keeps them as a draft.
+  const cancel = () => {
+    discard();
+    openForm = null;
+    void leave();
+  };
+
+  const restored = draft
+    ? h(
+        "div",
+        { class: "draft-note", role: "status" },
+        h("span", {}, "Restored your unsaved changes."),
+        button({
+          label: "Discard changes",
+          onClick: () => {
+            discard();
+            openForm = null;
+            showForm(item);
+          },
+        }),
+      )
+    : null;
 
   const form = h(
     "form",
     { class: "detail form", novalidate: true },
     h("h1", {}, item ? `Edit ${item.title}` : "New login"),
+    restored,
     field("Name", title),
     field("Username or email", username),
     h(
@@ -643,11 +735,15 @@ function showForm(item: Item | null) {
     field("2FA setup key", totp, "Paste the key the site shows when you turn on 2FA, or its otpauth:// link."),
     field("Notes", notes),
     error,
-    h("div", { class: "form-actions" }, save, button({ label: "Cancel", onClick: () => void cancel() })),
+    h("div", { class: "form-actions" }, save, button({ label: "Cancel", onClick: cancel })),
   );
 
+  form.addEventListener("input", () => {
+    if (dirty()) drafts.set(key, current());
+    else discard();
+  });
   form.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") void cancel();
+    if (e.key === "Escape") void leave();
   });
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -675,6 +771,8 @@ function showForm(item: Item | null) {
               : null,
         }),
       );
+      discard();
+      openForm = null;
       await refreshList();
       await select(result.id);
       toast(
@@ -697,6 +795,7 @@ function showForm(item: Item | null) {
     renderList();
   }
   pane().replaceChildren(form);
+  openForm = { key, dirty };
   title.focus();
 }
 

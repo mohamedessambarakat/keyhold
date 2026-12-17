@@ -342,3 +342,11 @@ select:focus-visible { outline: none; border-color: var(--accent); }
   .row { grid-template-columns: 1fr auto; }
   .row-label { grid-column: 1 / -1; }
 }
+.draft-note {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 8px 8px 14px; border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--border));
+  background: color-mix(in srgb, var(--warning) 8%, var(--surface));
+  font-size: 13px;
+}
+.draft-note > span { flex: 1; min-width: 12em; color: var(--text); }
