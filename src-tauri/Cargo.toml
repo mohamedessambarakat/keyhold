@@ -1,6 +1,6 @@
 [package]
 name = "keyhold"
-version = "0.3.0"
+version = "0.4.0"
 description = "Keyhold - a local password manager with 2FA codes"
 authors = ["essam"]
 license = "MIT"
