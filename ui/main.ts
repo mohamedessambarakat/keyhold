@@ -231,6 +231,9 @@ function setView(v: "items" | "agent" | "settings") {
     );
   }
   openForm = null;
+  // A new screen starts at its top (where Agent access shows requests waiting for approval);
+  // a refresh of the same screen keeps its place.
+  if (v !== view || v === "items") document.getElementById("pane")?.scrollTo(0, 0);
   view = v;
   document.getElementById("agent-nav")?.setAttribute("aria-current", String(v === "agent"));
   document.getElementById("settings-nav")?.setAttribute("aria-current", String(v === "settings"));
