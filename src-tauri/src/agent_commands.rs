@@ -56,6 +56,7 @@ impl AgentRuntime {
             Zeroizing::new(settings.token.clone()),
             agent::DEFAULT_PORT,
             on_change,
+            Arc::new(crate::browser::Browser::new(&crate::data_dir(app)?)),
         ));
         let runtime = AgentRuntime {
             core,
@@ -79,6 +80,18 @@ impl AgentRuntime {
     fn save_settings(&self) -> Result<(), String> {
         let json = serde_json::to_vec_pretty(&*self.settings.lock().unwrap()).map_err(|e| e.to_string())?;
         connect::write_private(&self.settings_path, &json)
+    }
+
+    /// Switches agent access on if it's off. Returns whether it was just turned on.
+    pub async fn ensure_enabled(&self) -> CmdResult<bool> {
+        if self.server.lock().unwrap().is_some() {
+            return Ok(false);
+        }
+        let handle = agent::start(self.core.clone()).await?;
+        *self.server.lock().unwrap() = Some(handle);
+        self.settings.lock().unwrap().enabled = true;
+        self.save_settings()?;
+        Ok(true)
     }
 
     fn token(&self) -> String {
@@ -105,6 +118,7 @@ pub struct AgentStatus {
     running: bool,
     url: String,
     pending: Vec<AccessRequest>,
+    fills: Vec<agent::FillRequest>,
     grants: Vec<GrantView>,
     activity: Vec<Activity>,
 }
@@ -142,6 +156,7 @@ pub fn agent_status(state: State<AppState>, rt: State<AgentRuntime>) -> AgentSta
             running: rt.server.lock().unwrap().is_some(),
             url: rt.core.url(),
             pending: rt.core.pending(),
+            fills: rt.core.fill_requests(),
             grants,
             activity: rt.core.activity(),
         }
@@ -156,8 +171,9 @@ pub async fn agent_set_enabled(enabled: bool, rt: State<'_, AgentRuntime>) -> Cm
             *rt.server.lock().unwrap() = Some(handle);
         }
     } else {
-        // Dropping the handle shuts the server down.
+        // Dropping the handle shuts the server down; the browser goes with it.
         rt.server.lock().unwrap().take();
+        rt.core.close_browser();
     }
     rt.settings.lock().unwrap().enabled = enabled;
     rt.save_settings()
@@ -237,6 +253,19 @@ pub fn agent_approve(input: ApproveInput, state: State<AppState>, rt: State<Agen
     Ok(())
 }
 
+/// Allow or decline one website login on the page shown to the user.
+#[tauri::command]
+pub fn agent_answer_fill(id: String, allow: bool, rt: State<AgentRuntime>) {
+    rt.core.answer_fill(&id, allow);
+}
+
+/// Closes Keyhold's browser, e.g. when the vault locks.
+pub fn close_browser(app: &AppHandle) {
+    if let Some(rt) = app.try_state::<AgentRuntime>() {
+        rt.core.close_browser();
+    }
+}
+
 #[tauri::command]
 pub fn agent_deny(request_id: String, rt: State<AgentRuntime>) {
     rt.core.deny(&request_id);
@@ -258,6 +287,20 @@ pub struct Preset {
     host: String,
     name: String,
     auth: Auth,
+}
+
+/// Logins whose key Keyhold recognizes as being for exactly this host. Safe to preselect:
+/// the match comes from Keyhold's own service table, never from what an agent claims.
+#[tauri::command]
+pub fn agent_matching_logins(host: String, state: State<AppState>) -> CmdResult<Vec<String>> {
+    let guard = state.vault.lock().unwrap();
+    let vault = guard.as_ref().ok_or("The vault is locked.")?;
+    Ok(vault
+        .items()
+        .iter()
+        .filter(|i| matches!(agent::detect_service(&i.password, &i.url), agent::Detection::Service { host: h, .. } if h == host))
+        .map(|i| i.id.clone())
+        .collect())
 }
 
 /// The services Keyhold knows, for the "Which service?" picker.

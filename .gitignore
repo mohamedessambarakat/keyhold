@@ -25,3 +25,8 @@ dist-ssr
 
 # Installers copied out of the build folders
 release/
+
+# Signing keys never belong in the repo
+*.key
+*.key.pub
+/~/

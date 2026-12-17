@@ -91,8 +91,29 @@ pub struct AgentCore {
     activity: Mutex<VecDeque<Activity>>,
     client: reqwest::Client,
     on_change: Box<dyn Fn(Change) + Send + Sync>,
+    /// Keyhold's own browser, for website logins.
+    browser: Arc<crate::browser::Browser>,
+    /// Website logins waiting for the user's approval, each with the agent's waiting call.
+    fills: Mutex<Vec<(FillRequest, Option<tokio::sync::oneshot::Sender<bool>>)>>,
+    /// When a password was last filled per site, so the next screen's 2FA field is trusted.
+    recent_password_fill: Mutex<std::collections::HashMap<String, std::time::Instant>>,
     /// Tests point grants at a local plain-HTTP server instead of `https://<host>`.
     test_base: Option<String>,
+}
+
+/// A website login waiting for the user to allow it on a specific page.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FillRequest {
+    pub id: String,
+    /// The login's name in Keyhold.
+    pub login: String,
+    pub site: String,
+    /// The exact page the agent wants it typed into.
+    pub url: String,
+    /// Self-reported by the agent.
+    pub agent: String,
+    pub created_at: u64,
 }
 
 pub struct Forwarded {
@@ -107,6 +128,7 @@ impl AgentCore {
         token: Zeroizing<String>,
         port: u16,
         on_change: Box<dyn Fn(Change) + Send + Sync>,
+        browser: Arc<crate::browser::Browser>,
     ) -> AgentCore {
         let client = reqwest::Client::builder()
             // A redirect could carry the credential to another host; hand it back instead.
@@ -125,8 +147,138 @@ impl AgentCore {
             activity: Mutex::new(VecDeque::new()),
             client,
             on_change,
+            browser,
+            fills: Mutex::new(Vec::new()),
+            recent_password_fill: Mutex::new(std::collections::HashMap::new()),
             test_base: None,
         }
+    }
+
+    pub async fn open_browser(&self) -> Result<String, String> {
+        self.browser.ensure_running().await?;
+        Ok(format!(
+            "Keyhold's browser is open. Drive it with your browser tool (the keyhold-browser MCP server, attached at {}). \
+Go to the site's sign-in page, then call log_in with the login's name. Never type passwords yourself.",
+            crate::browser::cdp_endpoint()
+        ))
+    }
+
+    /// Logs in on the open sign-in page with a shared website login, after the user
+    /// approves this specific page in Keyhold. The agent gets a summary, never the secrets.
+    pub async fn log_in(&self, name: &str, agent: &str) -> Result<String, String> {
+        let mut entry = Activity {
+            at: crate::now_secs(),
+            name: name.into(),
+            method: "LOG IN".into(),
+            host: String::new(),
+            path: String::new(),
+            status: 0,
+            note: String::new(),
+            agent: agent.into(),
+        };
+        let result = self.log_in_inner(name, agent, &mut entry).await;
+        match &result {
+            Ok(_) => entry.status = 200,
+            Err(e) => entry.note = e.clone(),
+        }
+        self.log(entry);
+        result
+    }
+
+    async fn log_in_inner(&self, name: &str, agent: &str, entry: &mut Activity) -> Result<String, String> {
+        let (site, login_title) = {
+            let guard = self.vault.lock().unwrap();
+            let vault = guard.as_ref().ok_or(LOCKED_MSG)?;
+            let grant = vault
+                .grant_by_name(name)
+                .ok_or_else(|| format!("No login named \"{name}\". Call list_secrets to see what's shared."))?;
+            if grant.auth != Auth::Website {
+                return Err(format!("\"{name}\" is an API key: use http_request with it, not log_in."));
+            }
+            if grant.paused {
+                return Err(format!("\"{name}\" is paused. Ask the user to review it in Keyhold."));
+            }
+            let title = vault.item(&grant.item_id).map(|i| i.title.clone()).ok_or("The login behind this was deleted.")?;
+            (grant.host.clone(), title)
+        };
+        entry.host = site.clone();
+        let tab = self.browser.find_login_tab(&site).await?;
+        entry.path = tab.url.clone();
+
+        // Every website login is approved by the user, for this exact page. An agent driving
+        // the browser could otherwise log in on a change-password or disable-2FA page.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let id = uuid::Uuid::new_v4().to_string();
+        {
+            // One waiting prompt per login, so an agent can't bury the user in them.
+            let fills = self.fills.lock().unwrap();
+            if fills.iter().any(|(r, _)| r.site == site) {
+                return Err(format!("A login to {site} is already waiting for the user's approval."));
+            }
+        }
+        self.fills.lock().unwrap().push((
+            FillRequest { id: id.clone(), login: login_title, site: site.clone(), url: tab.url.clone(), agent: agent.into(), created_at: crate::now_secs() },
+            Some(tx),
+        ));
+        (self.on_change)(Change::NewRequest);
+        let answer = tokio::time::timeout(Duration::from_secs(120), rx).await;
+        self.fills.lock().unwrap().retain(|(r, _)| r.id != id);
+        (self.on_change)(Change::Activity);
+        match answer {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) => return Err("The user declined this login.".into()),
+            _ => return Err("The user didn't approve the login in Keyhold within 2 minutes.".into()),
+        }
+
+        let creds = {
+            let guard = self.vault.lock().unwrap();
+            let vault = guard.as_ref().ok_or(LOCKED_MSG)?;
+            let grant = vault.grant_by_name(name).ok_or("This login was removed meanwhile.")?;
+            let item = vault.item(&grant.item_id).ok_or("The login behind this was deleted.")?;
+            let totp_code = if item.totp.is_empty() {
+                None
+            } else {
+                Some(Zeroizing::new(crate::totp::code_at(&item.totp, crate::now_secs())?.code))
+            };
+            let recent = self.recent_password_fill.lock().unwrap().get(&site).is_some_and(|t| t.elapsed() < Duration::from_secs(180));
+            crate::browser::Credentials {
+                username: Zeroizing::new(item.username.clone()),
+                password: Zeroizing::new(item.password.clone()),
+                totp_code,
+                expecting_code: recent,
+            }
+        };
+        let filled = self.browser.fill(&tab, &creds).await?;
+        Ok(match filled {
+            crate::browser::Filled::Password => {
+                self.recent_password_fill.lock().unwrap().insert(site.clone(), std::time::Instant::now());
+                format!("Keyhold filled the username and password on {site} and submitted. If the site asks for a 2FA code next, call log_in again.")
+            }
+            crate::browser::Filled::UsernameOnly => {
+                format!("Keyhold filled the username on {site} and continued. When the password screen shows, call log_in again.")
+            }
+            crate::browser::Filled::Code => format!("Keyhold filled the 2FA code on {site} and submitted."),
+        })
+    }
+
+    pub fn fill_requests(&self) -> Vec<FillRequest> {
+        self.fills.lock().unwrap().iter().map(|(r, _)| r.clone()).collect()
+    }
+
+    /// The user's answer to a website-login approval.
+    pub fn answer_fill(&self, id: &str, allow: bool) {
+        let mut fills = self.fills.lock().unwrap();
+        if let Some((_, tx)) = fills.iter_mut().find(|(r, _)| r.id == id)
+            && let Some(tx) = tx.take()
+        {
+            let _ = tx.send(allow);
+        }
+    }
+
+    /// Closes Keyhold's browser: on lock, when agent access is turned off, before updates.
+    pub fn close_browser(&self) {
+        self.browser.close();
+        self.recent_password_fill.lock().unwrap().clear();
     }
 
     pub fn url(&self) -> String {
@@ -232,6 +384,9 @@ impl AgentCore {
                     "Access \"{name}\" is paused because a response contained part of the secret. Ask the user to review it in Keyhold."
                 ));
             }
+            if grant.auth == Auth::Website {
+                return Err(format!("\"{name}\" is a website login: use log_in with it, not http_request."));
+            }
             let item = vault.item(&grant.item_id).ok_or("The login behind this access was deleted.")?;
             (grant, Zeroizing::new(item.username.clone()), Zeroizing::new(item.password.clone()))
         };
@@ -262,6 +417,7 @@ impl AgentCore {
                 let header = HeaderName::try_from(name.as_str()).map_err(|_| "Invalid header name in this access.")?;
                 out.insert(header, secret_header(&password)?);
             }
+            Auth::Website => return Err("Website logins can't be sent as API requests.".into()),
             Auth::Query { name } => {
                 // Rebuild only by dropping our parameter: re-serializing the rest would change
                 // the agent's encoding and break signed URLs.
@@ -411,14 +567,27 @@ impl AgentCore {
             .grants()
             .iter()
             .map(|g| {
-                json!({
-                    "name": g.name,
-                    "host": g.host,
-                    "paused": g.paused,
-                    "login": vault.item(&g.item_id).map(|i| i.title.clone()).unwrap_or_default(),
-                    "how": format!("http_request with secret=\"{}\" and a path on https://{}", g.name, g.host),
-                    "proxyUrl": format!("http://127.0.0.1:{}/proxy/{}/", self.port, g.name),
-                })
+                let login = vault.item(&g.item_id).map(|i| i.title.clone()).unwrap_or_default();
+                if g.auth == Auth::Website {
+                    json!({
+                        "name": g.name,
+                        "kind": "website login",
+                        "site": g.host,
+                        "paused": g.paused,
+                        "login": login,
+                        "how": format!("open_browser, go to the {} sign-in page with your browser tool, then log_in with login=\"{}\"", g.host, g.name),
+                    })
+                } else {
+                    json!({
+                        "name": g.name,
+                        "kind": "API key",
+                        "host": g.host,
+                        "paused": g.paused,
+                        "login": login,
+                        "how": format!("http_request with secret=\"{}\" and a path on https://{}", g.name, g.host),
+                        "proxyUrl": format!("http://127.0.0.1:{}/proxy/{}/", self.port, g.name),
+                    })
+                }
             })
             .collect())
     }
@@ -538,8 +707,9 @@ async fn proxy(State(core): State<Arc<AgentCore>>, method: Method, uri: Uri, hea
 const MODERN: &str = "2026-07-28";
 const LEGACY: [&str; 3] = ["2025-11-25", "2025-06-18", "2025-03-26"];
 const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
-const INSTRUCTIONS: &str = "Keyhold lets you call APIs with the user's saved credentials without seeing them. \
-Call list_secrets to see what you may use, then http_request with that secret name and a path. \
+const INSTRUCTIONS: &str = "Keyhold lets you use the user's saved credentials without seeing them. \
+Call list_secrets to see what you may use. API keys: http_request with that name and a path. \
+Website logins: open_browser, go to the sign-in page with your browser tool, then log_in. \
 If what you need isn't listed, call request_access and ask the user to approve it in Keyhold. \
 Never ask the user to paste a password or API key into the chat.";
 
@@ -656,6 +826,23 @@ fn tool_definitions() -> Value {
             },
         },
         {
+            "name": "open_browser",
+            "title": "Open Keyhold's browser",
+            "description": "Starts Keyhold's browser for website logins. Drive it with your browser tool (the keyhold-browser MCP server), then call log_in on a sign-in page.",
+            "inputSchema": {"type": "object", "additionalProperties": false},
+        },
+        {
+            "name": "log_in",
+            "title": "Log in to a website",
+            "description": "On the sign-in page open in Keyhold's browser, Keyhold types the username, password and 2FA code of a shared website login and submits. You never see them. Call again if the site asks for more (e.g. password after username, then a 2FA code).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"login": {"type": "string", "description": "Name of a website login from list_secrets, e.g. instagram"}},
+                "required": ["login"],
+                "additionalProperties": false,
+            },
+        },
+        {
             "name": "request_access",
             "title": "Ask the user for access",
             "description": "Asks the user to let you use one of their saved logins with a host. The user picks the login and approves in the Keyhold app; then it appears in list_secrets.",
@@ -712,6 +899,11 @@ async fn call_tool(core: &AgentCore, name: &str, args: &Value, agent: &str) -> R
             }
             let out = format!("HTTP {}\ncontent-type: {content_type}\n\n{text}", f.status);
             if f.status >= 400 { Err(out) } else { Ok(Some(out)) }
+        }
+        "open_browser" => Ok(Some(core.open_browser().await?)),
+        "log_in" => {
+            let login = args["login"].as_str().ok_or("login is required")?;
+            Ok(Some(core.log_in(login, agent).await?))
         }
         "request_access" => {
             let host = args["host"].as_str().ok_or("host is required")?;
@@ -1002,7 +1194,7 @@ fn is_reserved_header(name: &str) -> bool {
 
 /// A well-known API: everything needed to approve it in one click, plus where the user
 /// gets a key for it.
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Preset {
     pub label: &'static str,
@@ -1011,6 +1203,9 @@ pub struct Preset {
     pub auth: Auth,
     /// What to save in the login's password field, in plain words.
     pub key_hint: &'static str,
+    /// Key prefixes that identify this service for certain.
+    #[serde(skip)]
+    pub prefixes: &'static [&'static str],
 }
 
 pub fn presets() -> Vec<Preset> {
@@ -1018,24 +1213,87 @@ pub fn presets() -> Vec<Preset> {
     let query = |n: &str| Auth::Query { name: n.into() };
     vec![
         Preset { label: "GitHub", host: "api.github.com", name: "github", auth: Auth::Bearer,
+            prefixes: &["github_pat_", "ghp_", "gho_", "ghu_", "ghs_"],
             key_hint: "A personal access token from GitHub → Settings → Developer settings → Personal access tokens." },
         Preset { label: "OpenAI", host: "api.openai.com", name: "openai", auth: Auth::Bearer,
+            prefixes: &["sk-proj-", "sk-svcacct-", "sk-admin-"],
             key_hint: "An API key from platform.openai.com → API keys (starts with sk-)." },
         Preset { label: "Anthropic", host: "api.anthropic.com", name: "anthropic", auth: header("x-api-key"),
+            prefixes: &["sk-ant-"],
             key_hint: "An API key from console.anthropic.com → API keys (starts with sk-ant-)." },
         Preset { label: "Google Gemini", host: "generativelanguage.googleapis.com", name: "gemini", auth: header("x-goog-api-key"),
+            prefixes: &["AIza"],
             key_hint: "An API key from aistudio.google.com → Get API key." },
         Preset { label: "Instagram Graph API", host: "graph.instagram.com", name: "instagram", auth: query("access_token"),
+            prefixes: &["IGAA", "IGQV"],
             key_hint: "An Instagram access token from the Meta developer dashboard (Business or Creator accounts). Your Instagram password won't work here." },
         Preset { label: "Facebook Graph API", host: "graph.facebook.com", name: "facebook", auth: query("access_token"),
+            prefixes: &["EAA"],
             key_hint: "An access token from the Meta developer dashboard. Your Facebook password won't work here." },
         Preset { label: "Stripe", host: "api.stripe.com", name: "stripe", auth: Auth::Bearer,
+            prefixes: &["sk_live_", "sk_test_", "rk_live_", "rk_test_"],
             key_hint: "A secret or restricted key from dashboard.stripe.com → Developers → API keys." },
         Preset { label: "Vercel", host: "api.vercel.com", name: "vercel", auth: Auth::Bearer,
+            prefixes: &[],
             key_hint: "A token from vercel.com → Account settings → Tokens." },
         Preset { label: "Cloudflare", host: "api.cloudflare.com", name: "cloudflare", auth: Auth::Bearer,
+            prefixes: &[],
             key_hint: "An API token from dash.cloudflare.com → My Profile → API Tokens." },
     ]
+}
+
+/// What Keyhold makes of a saved secret, for the "Let agents use this" switch.
+#[derive(Serialize, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Detection {
+    /// The key's own prefix proves which API it belongs to, so Keyhold knows the one host it
+    /// may go to. `sensitive` keys (live payment, admin) start switched off.
+    Service { label: String, host: String, name: String, sensitive: bool },
+    /// Anything else saved with a website: agents may have Keyhold log in there with it.
+    /// `site` is None until a website is saved.
+    #[serde(rename_all = "camelCase")]
+    WebsiteLogin { site: Option<String> },
+    /// Looks like an API key Keyhold can't place; an agent can ask for it to be approved.
+    UnknownKey,
+    Empty,
+}
+
+/// API keys are long and have no spaces; passwords people type usually aren't.
+fn looks_like_token(secret: &str) -> bool {
+    secret.len() >= 20 && secret.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
+}
+
+/// Keys that can move money or manage other keys: shared only when the user switches them on.
+const SENSITIVE_PREFIXES: [&str; 4] = ["sk_live_", "rk_live_", "sk-admin-", "sk-ant-admin"];
+
+/// Works out what a saved secret is. Only a key's own prefix makes it an API key, and only
+/// when the rest looks like a real key: a saved website never turns a password into an API
+/// credential, so a website password can't end up sent to an API.
+pub fn detect_service(secret: &str, url: &str) -> Detection {
+    let secret = secret.trim();
+    if secret.is_empty() {
+        return Detection::Empty;
+    }
+    let token = looks_like_token(secret);
+    // Longest prefix wins, so sk-ant- (Anthropic) beats a shorter match.
+    let by_prefix = presets()
+        .into_iter()
+        .flat_map(|p| p.prefixes.iter().map(move |x| (p.clone(), *x)))
+        .filter(|(_, x)| secret.starts_with(x) && secret.len() >= x.len() + 16)
+        .max_by_key(|(_, x)| x.len());
+    if let (true, Some((p, _))) = (token, by_prefix) {
+        return Detection::Service {
+            label: p.label.into(),
+            host: p.host.into(),
+            name: p.name.into(),
+            sensitive: SENSITIVE_PREFIXES.iter().any(|s| secret.starts_with(s)),
+        };
+    }
+    match crate::browser::site_of(url) {
+        Some(site) => Detection::WebsiteLogin { site: Some(site) },
+        None if token => Detection::UnknownKey,
+        None => Detection::WebsiteLogin { site: None },
+    }
 }
 
 fn is_known_service(host: &str) -> bool {
@@ -1061,6 +1319,7 @@ pub fn new_grant(name: &str, item_id: &str, host: &str, auth: Auth) -> Result<Gr
         auth,
         created_at: crate::now_secs(),
         paused: false,
+        auto: false,
     })
 }
 
@@ -1117,6 +1376,7 @@ mod tests {
             Zeroizing::new(TOKEN.into()),
             DEFAULT_PORT,
             Box::new(|_| {}),
+            Arc::new(crate::browser::Browser::new(dir.path())),
         );
         core.test_base = test_base;
         (Arc::new(core), dir)
@@ -1279,7 +1539,7 @@ mod tests {
 
         let list = mcp(&core, json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).await;
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["list_secrets", "http_request", "request_access"]);
+        assert_eq!(names, ["list_secrets", "http_request", "open_browser", "log_in", "request_access"]);
         assert!(list["result"].get("resultType").is_none());
 
         let secrets = mcp(&core, json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_secrets","arguments":{}}})).await;
@@ -1371,6 +1631,31 @@ mod tests {
         assert!(parse_auth("cookie").is_err());
         assert_eq!(slug("My GitHub (work)!"), "my-github-work");
         assert_eq!(preset_for("api.example.co").0, "example");
+    }
+
+    #[test]
+    fn detects_services_from_keys_and_websites() {
+        let svc = |s: &str, u: &str| match detect_service(s, u) {
+            Detection::Service { name, sensitive, .. } => format!("{name}{}", if sensitive { "!" } else { "" }),
+            other => format!("{other:?}"),
+        };
+        assert_eq!(svc("ghp_0123456789abcdefghijTEST", ""), "github");
+        assert_eq!(svc("github_pat_11ABCDEFG0123456789_abcdefghij", ""), "github");
+        assert_eq!(svc("sk-ant-api03-abcdefghijklmnopqrstuvwxyz", ""), "anthropic");
+        assert_eq!(svc("sk-ant-admin01-abcdefghijklmnopqrstuvwxyz", ""), "anthropic!");
+        assert_eq!(svc("sk-proj-abcdefghijklmnopqrstuvwxyz0123", ""), "openai");
+        assert_eq!(svc("sk_live_51HxYzAbCdEfGhIjKlMnOp", ""), "stripe!");
+        assert_eq!(svc("sk_test_51HxYzAbCdEfGhIjKlMnOp", ""), "stripe");
+        assert_eq!(svc("AIzaSyA-abcdefghijklmnopqrstuvwxyz0123", ""), "gemini");
+        // A website never makes a secret an API key: Apple-style generated passwords and
+        // look-alike passwords become website logins.
+        let insta = Detection::WebsiteLogin { site: Some("instagram.com".into()) };
+        assert_eq!(detect_service("abcdef-ghijkl-mnopqr", "https://www.instagram.com/"), insta);
+        assert_eq!(detect_service("my-insta-password", "instagram.com"), insta);
+        assert_eq!(detect_service("EAAgle 2024!", "facebook.com"), Detection::WebsiteLogin { site: Some("facebook.com".into()) });
+        assert_eq!(detect_service("AIzaShort", ""), Detection::WebsiteLogin { site: None });
+        assert_eq!(detect_service("aBcD1234eFgH5678iJkL9012", ""), Detection::UnknownKey);
+        assert_eq!(detect_service("  ", "github.com"), Detection::Empty);
     }
 
     #[test]

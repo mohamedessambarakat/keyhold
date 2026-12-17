@@ -1,4 +1,4 @@
-import { Download, FileWarning, KeyRound, Settings } from "lucide";
+import { Download, FileWarning, KeyRound, RefreshCw, Settings } from "lucide";
 import { api, errorText } from "./api";
 import { busy, button, h, icon, toast } from "./dom";
 
@@ -133,6 +133,47 @@ function exportCard() {
   );
 }
 
+/** Shows the version, checks GitHub for a newer signed release, installs it in place. */
+export function updatesCard(autoCheck = false) {
+  const status = h("p", { class: "muted settings-note" }, "");
+  const check = button({ label: "Check for updates", icon: RefreshCw });
+  const install = button({ label: "Install and restart", variant: "primary" });
+  install.hidden = true;
+  const run = async () => {
+    status.textContent = "Checking…";
+    try {
+      const u = await api.checkUpdate();
+      if (u.available) {
+        status.textContent = `Keyhold ${u.available} is available (you have ${u.current}).`;
+        install.hidden = false;
+      } else {
+        status.textContent = `You have the latest version (${u.current}).`;
+      }
+    } catch (err) {
+      status.textContent = errorText(err);
+    }
+  };
+  check.addEventListener("click", () => busy(check, run));
+  install.addEventListener("click", () =>
+    busy(install, async () => {
+      try {
+        status.textContent = "Downloading the update. Keyhold restarts when it's done; unlock it again after.";
+        await api.installUpdate();
+      } catch (err) {
+        status.textContent = errorText(err);
+      }
+    }),
+  );
+  if (autoCheck) void run();
+  return h(
+    "section",
+    { class: "card card-pad settings-card" },
+    h("div", { class: "settings-title" }, icon(RefreshCw, 18), h("h2", {}, "Updates")),
+    status,
+    h("div", { class: "form-actions" }, check, install),
+  );
+}
+
 export function renderSettings(pane: HTMLElement) {
   pane.replaceChildren(
     h(
@@ -144,6 +185,7 @@ export function renderSettings(pane: HTMLElement) {
         h("div", { class: "lock-mark" }, icon(Settings, 22)),
         h("div", { class: "detail-title" }, h("h1", {}, "Settings")),
       ),
+      updatesCard(true),
       changePasswordCard(),
       exportCard(),
     ),

@@ -1,5 +1,6 @@
 mod agent;
 mod agent_commands;
+mod browser;
 mod connect;
 mod idle;
 mod settings_commands;
@@ -74,6 +75,20 @@ struct ItemInput {
     url: String,
     totp: String,
     notes: String,
+    /// Let agents use this login's key. `None` leaves its current agent access alone.
+    #[serde(default)]
+    #[zeroize(skip)]
+    share_with_agents: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveResult {
+    id: String,
+    /// The name agents use for this login, when it's shared.
+    shared_as: Option<String>,
+    /// Sharing the first key switched agent access on.
+    agent_access_turned_on: bool,
 }
 
 /// Where the vault and settings live. Dev builds get their own folder, so running or
@@ -137,6 +152,8 @@ fn lock(app: AppHandle, state: State<AppState>) {
 
 fn lock_now(app: &AppHandle, state: &AppState) {
     state.vault.lock().unwrap().take();
+    // Logged-in sessions in Keyhold's browser shouldn't outlive the unlocked vault.
+    agent_commands::close_browser(app);
     clear_clipboard_if_ours(app, state, None);
     let _ = app.emit("locked", ());
 }
@@ -194,7 +211,7 @@ async fn write_blocking<T: Send + 'static>(
 }
 
 #[tauri::command]
-async fn save_item(input: ItemInput, app: AppHandle) -> CmdResult<String> {
+async fn save_item(input: ItemInput, app: AppHandle) -> CmdResult<SaveResult> {
     let item = validated(Item {
         id: input.id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
         title: input.title.clone(),
@@ -206,8 +223,82 @@ async fn save_item(input: ItemInput, app: AppHandle) -> CmdResult<String> {
         updated_at: now_secs(),
     })?;
     let id = item.id.clone();
-    write_blocking(app, move |v| v.upsert(item).map_err(|e| e.to_string())).await?;
-    Ok(id)
+    // A website password is shared as a login Keyhold types in, only on its own site.
+    // What sharing fits this secret: a recognized key goes to its service's API only; a
+    // website password can only be typed in by Keyhold on its own site.
+    let fit = match agent::detect_service(&item.password, &item.url) {
+        agent::Detection::Service { host, name, .. } => {
+            let auth = agent::preset_for(&host).1;
+            Some((name, host, auth))
+        }
+        agent::Detection::WebsiteLogin { site: Some(site) } => {
+            Some((agent::slug(&crate::browser::login_name(&site)), site, vault::Auth::Website))
+        }
+        _ => None,
+    };
+    let share = input.share_with_agents;
+    let item_id = id.clone();
+    let shared_as = write_blocking(app.clone(), move |v| {
+        v.upsert(item).map_err(|e| e.to_string())?;
+        let set = |v: &mut Vault, to: Option<(String, String, vault::Auth)>| {
+            v.set_item_sharing(&item_id, to.as_ref().map(|(n, h, a)| (n.as_str(), h.as_str(), a.clone())))
+                .map_err(|e| e.to_string())
+        };
+        match share {
+            Some(true) => set(v, fit),
+            Some(false) => set(v, None),
+            // No choice made: keep the switch's access only while it still fits the secret,
+            // so replacing a GitHub token with a web password can't keep sending it to the
+            // API. A misfit is dropped, never quietly pointed somewhere new.
+            None => {
+                let stale = v.item_sharing(&item_id).is_some_and(|g| {
+                    g.auto && fit.as_ref().is_none_or(|(_, host, auth)| g.host != *host || g.auth != *auth)
+                });
+                if stale {
+                    set(v, None)?;
+                }
+                Ok(v.item_sharing(&item_id).map(|g| g.name.clone()))
+            }
+        }
+    })
+    .await?;
+    let agent_access_turned_on = match &shared_as {
+        Some(_) => app.state::<agent_commands::AgentRuntime>().ensure_enabled().await?,
+        None => false,
+    };
+    Ok(SaveResult { id, shared_as, agent_access_turned_on })
+}
+
+/// What Keyhold makes of a secret as it's typed, for the login form's agent switch.
+#[tauri::command]
+fn detect_service(password: String, url: String) -> agent::Detection {
+    let password = Zeroizing::new(password);
+    agent::detect_service(&password, &url)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Sharing {
+    name: String,
+    host: String,
+    paused: bool,
+    /// A website login Keyhold types in, rather than an API key.
+    website: bool,
+    /// Made by the login's switch (as opposed to approved by hand).
+    auto: bool,
+}
+
+#[tauri::command]
+fn item_sharing(id: String, state: State<AppState>) -> CmdResult<Option<Sharing>> {
+    let guard = state.vault.lock().unwrap();
+    let vault = guard.as_ref().ok_or("The vault is locked.")?;
+    Ok(vault.item_sharing(&id).map(|g| Sharing {
+        name: g.name.clone(),
+        host: g.host.clone(),
+        paused: g.paused,
+        website: g.auth == vault::Auth::Website,
+        auto: g.auto,
+    }))
 }
 
 #[tauri::command]
@@ -313,13 +404,18 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let path = data_dir(app.handle())?.join("vault.keyhold");
-            if cfg!(debug_assertions)
-                && let Some(w) = app.get_webview_window("main")
-            {
-                let _ = w.set_title("Keyhold (dev)");
+            // The window is built here rather than from config so a dev build gets its own
+            // web view data folder: Windows refuses two differently configured web views on
+            // one folder, which would stop a dev build while the installed app is running.
+            let config = app.config().app.windows.first().cloned().ok_or("no window config")?;
+            let mut window = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)?;
+            if cfg!(debug_assertions) {
+                window = window.title("Keyhold (dev)").data_directory(data_dir(app.handle())?.join("webview"));
             }
+            window.build()?;
             let state = AppState {
                 path,
                 vault: Arc::new(Mutex::new(None)),
@@ -349,6 +445,8 @@ pub fn run() {
             totp_code,
             copy_field,
             activity,
+            detect_service,
+            item_sharing,
             agent_commands::agent_status,
             agent_commands::agent_set_enabled,
             agent_commands::agent_connect,
@@ -358,14 +456,24 @@ pub fn run() {
             agent_commands::agent_reset_token,
             agent_commands::agent_approve,
             agent_commands::agent_deny,
+            agent_commands::agent_answer_fill,
             agent_commands::agent_remove_grant,
             agent_commands::agent_resume_grant,
             settings_commands::change_master_password,
             settings_commands::export_backup,
             settings_commands::export_csv,
+            settings_commands::check_update,
+            settings_commands::install_update,
             agent_commands::agent_preset,
-            agent_commands::agent_presets
+            agent_commands::agent_presets,
+            agent_commands::agent_matching_logins
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // Keyhold's browser and its logged-in sessions never outlive Keyhold.
+            if let tauri::RunEvent::Exit = event {
+                agent_commands::close_browser(app);
+            }
+        });
 }

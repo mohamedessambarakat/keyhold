@@ -2,7 +2,7 @@ import { Bot, Check, Circle, CircleCheck, Copy, Plus, RotateCcw, Trash2, X } fro
 import { api, errorText, type AgentStatus, type Auth, type ItemSummary, type Preset } from "./api";
 import { busy, button, h, icon, toast } from "./dom";
 
-type AuthKind = Auth["kind"];
+type AuthKind = Exclude<Auth["kind"], "website">;
 
 const AUTH_LABEL: Record<AuthKind, string> = {
   bearer: "Bearer token",
@@ -12,6 +12,7 @@ const AUTH_LABEL: Record<AuthKind, string> = {
 };
 
 export function authText(a: Auth): string {
+  if (a.kind === "website") return "Website login";
   if (a.kind === "header") return `Header ${a.name}`;
   if (a.kind === "query") return `Query ?${a.name}=`;
   return AUTH_LABEL[a.kind];
@@ -94,7 +95,7 @@ function accessForm(ctx: Ctx, init: { requestId: string | null; host: string; na
   const name = h("input", { value: init.name, "aria-label": "Name agents use", spellcheck: "false", class: "mono" });
   const kind = h("select", { "aria-label": "How the key is sent" });
   for (const k of Object.keys(AUTH_LABEL) as AuthKind[]) kind.append(h("option", { value: k }, AUTH_LABEL[k]));
-  kind.value = init.auth.kind;
+  kind.value = init.auth.kind === "website" ? "bearer" : init.auth.kind;
   const param = h("input", {
     value: init.auth.kind === "header" || init.auth.kind === "query" ? init.auth.name : "",
     "aria-label": "Header or parameter name",
@@ -109,7 +110,7 @@ function accessForm(ctx: Ctx, init: { requestId: string | null; host: string; na
   kind.addEventListener("change", syncParam);
 
   const setAuth = (a: Auth) => {
-    kind.value = a.kind;
+    kind.value = a.kind === "website" ? "bearer" : a.kind;
     param.value = a.kind === "header" || a.kind === "query" ? a.name : "";
     syncParam();
   };
@@ -122,7 +123,7 @@ function accessForm(ctx: Ctx, init: { requestId: string | null; host: string; na
       "div",
       { class: "form-grid" },
       h("label", { class: "field" }, h("span", {}, "API address"), host, hint("Keyhold sends the key to this address only. Find it in the service's API docs, e.g. api.github.com.")),
-      h("label", { class: "field" }, h("span", {}, "Name agents use"), name, hint("The nickname your agent asks for. It never sees the key itself.")),
+      h("label", { class: "field" }, h("span", {}, "Name agents use"), name, hint("The nickname your agent asks for. The key itself never appears in its chat.")),
       h("label", { class: "field" }, h("span", {}, "Sent as"), kind, hint("How the API expects the key. Its docs call it a bearer token, an API-key header or a query parameter.")),
       paramField,
     ),
@@ -189,6 +190,13 @@ function accessForm(ctx: Ctx, init: { requestId: string | null; host: string; na
   syncParam();
   // A request names its own host and style: keep those, just explain the service.
   if (init.requestId) {
+    // One recognized key for exactly this service: pick it, so approving is one click.
+    void api.agentMatchingLogins(init.host).then((ids) => {
+      if (ids.length === 1 && !login.value) {
+        login.value = ids[0];
+        checkMatch();
+      }
+    });
     // The agent asked for one service: approving must not quietly grant a different one.
     service.disabled = true;
     const p = presetFor(init.host);
@@ -250,7 +258,7 @@ function scopeNote() {
   return h(
     "p",
     { class: "scope-note" },
-    "For API keys and tokens, like a GitHub token or an OpenAI key. Agents can't sign in to websites (such as instagram.com) with your password.",
+    "API keys: agents call the service through Keyhold. Website logins: you approve each one, then Keyhold types the password into its own browser. Either way the secret never appears in the agent's chat.",
   );
 }
 
@@ -272,11 +280,11 @@ function gettingStarted(s: AgentStatus, onAdd: () => void) {
       step(connected, "Connect your agent", "Click Connect next to it under Agents, then start a new session of that agent."),
       step(
         added,
-        "Choose a key it may use",
-        "Save the service's API key as a login (key in the password field), then add it here. Or let the agent ask, and approve its request.",
-        added ? undefined : button({ label: "Add access", icon: Plus, onClick: onAdd }),
+        "Share a login",
+        'Open a login and switch on "Let agents use this". Keyhold recognizes API keys and website logins by itself.',
+        added ? undefined : button({ label: "Add access by hand", icon: Plus, onClick: onAdd }),
       ),
-      step(tried, "Ask your agent to use it", 'For example: "Use my GitHub key from Keyhold to list my repositories."'),
+      step(tried, "Ask your agent to use it", 'For example: "Log in to Instagram with Keyhold" or "Use my GitHub key from Keyhold to list my repositories."'),
     );
     el.hidden = connected && added && tried;
   };
@@ -294,6 +302,55 @@ function gettingStarted(s: AgentStatus, onAdd: () => void) {
       render();
     },
   };
+}
+
+/**
+ * Website-login approvals, shown over whatever screen is open: the agent is waiting on them,
+ * and the page address is the thing the user must check.
+ */
+export function renderFillPrompts(s: AgentStatus | null) {
+  let host = document.getElementById("fill-prompts");
+  if (!host) {
+    host = h("div", { id: "fill-prompts", "aria-live": "assertive" });
+    document.body.append(host);
+  }
+  const fills = s?.fills ?? [];
+  const shown = new Set([...host.querySelectorAll<HTMLElement>("[data-fill]")].map((e) => e.dataset.fill));
+  for (const el of host.querySelectorAll<HTMLElement>("[data-fill]")) {
+    if (!fills.some((f) => f.id === el.dataset.fill)) el.remove();
+  }
+  for (const f of fills) {
+    if (shown.has(f.id)) continue;
+    const answer = (allow: boolean) => async () => {
+      card.remove();
+      await api.agentAnswerFill(f.id, allow).catch(() => {});
+    };
+    const card = h(
+      "section",
+      { class: "card card-pad fill-prompt", role: "alertdialog", "aria-label": `Allow login to ${f.site}?`, "data-fill": f.id },
+      h("div", { class: "settings-title" }, icon(Bot, 18), h("h2", {}, `Log in to ${f.site}?`)),
+      h(
+        "p",
+        {},
+        f.agent ? `An agent calling itself ` : "An agent ",
+        f.agent ? h("strong", {}, f.agent) : null,
+        ` wants Keyhold to log in with "${f.login}" on this page:`,
+      ),
+      h("p", { class: "mono fill-url" }, f.url),
+      h("p", { class: "muted fill-note" }, "Only allow it if this is the sign-in page you expect. Keyhold fills it and submits; the password never appears in the agent's chat."),
+      h(
+        "div",
+        { class: "form-actions" },
+        button({ label: "Allow", icon: Check, variant: "primary", onClick: answer(true) }),
+        button({ label: "Decline", icon: X, onClick: answer(false) }),
+      ),
+    );
+    host.append(card);
+    // Focus the card, not Allow: a prompt that pops up while you type must not be approved
+    // by a stray Enter or Space.
+    card.tabIndex = -1;
+    card.focus();
+  }
 }
 
 export async function renderAgentScreen(ctx: Ctx) {
@@ -346,7 +403,7 @@ export async function renderAgentScreen(ctx: Ctx) {
             { class: "steps muted" },
             h("li", {}, "Connect your agent with one click."),
             h("li", {}, "Choose which key it may use, and with which service."),
-            h("li", {}, "Keyhold adds the key to the agent's requests. The agent never sees it."),
+            h("li", {}, "Keyhold adds the key to the agent's requests, so it never appears in the agent's chat."),
           ),
           scopeNote(),
         ),

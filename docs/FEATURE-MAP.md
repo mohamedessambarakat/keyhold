@@ -16,6 +16,8 @@
 | Change master password | Settings → Master password | Current password, then the new one twice |
 | Encrypted backup | Settings → Export | Save encrypted backup; pick where in the Save dialog |
 | CSV export | Settings → Export | Export as CSV (unencrypted), then your master password |
+| Let agents use this | New / edit login → switch under Website | On by default for recognized API keys; for website passwords it lets agents log in through Keyhold |
+| Updates | Settings → Updates, or the Update pill next to "Keyhold" | Check for updates; Install and restart |
 | Agent access | Right pane | **Agent access** in the sidebar footer; a badge counts requests waiting |
 | Connect an agent | Agent access → Agents | Connect / Disconnect per agent; Copy setup for others |
 | Getting started | Agent access, top | Checklist that ticks itself off; hidden once all three steps are done |

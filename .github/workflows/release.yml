@@ -1,0 +1,84 @@
+name: Release
+
+# Push a tag like v0.3.0 to build, sign and publish installers for Windows and macOS.
+# The release stays a draft until every file is up, so "latest" never points at a
+# half-finished release (the README download buttons and the in-app updater use it).
+on:
+  push:
+    tags: ['v*']
+
+# Nothing by default; each job asks only for what it needs.
+permissions: {}
+
+jobs:
+  build:
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: windows-latest
+            args: ''
+          - os: macos-latest
+            args: '--target universal-apple-darwin'
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Refuse to ship without the update-signing public key
+        shell: bash
+        run: |
+          if grep -q PUBLIC_KEY_PENDING src-tauri/tauri.conf.json; then
+            echo "::error::Set plugins.updater.pubkey in tauri.conf.json first; without it installs could never verify an update."
+            exit 1
+          fi
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: Keyhold __VERSION__
+          releaseBody: See the notes below.
+          releaseDraft: true
+          args: ${{ matrix.args }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Check the update file covers every platform
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p latest.json -O latest.json
+          for p in windows-x86_64 darwin-aarch64 darwin-x86_64; do
+            jq -e --arg p "$p" '.platforms[$p].signature | length > 0' latest.json > /dev/null || { echo "::error::latest.json has no signed $p entry"; exit 1; }
+          done
+      - name: Add the fixed-name copies the README download buttons link to
+        run: |
+          mkdir out && cd out
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*_x64-setup.exe' -p '*_x64_en-US.msi' -p '*_universal.dmg'
+          mv *_x64-setup.exe Keyhold-Windows-Setup.exe
+          mv *_x64_en-US.msi Keyhold-Windows.msi
+          mv *_universal.dmg Keyhold-macOS.dmg
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber Keyhold-Windows-Setup.exe Keyhold-Windows.msi Keyhold-macOS.dmg
+      - name: Publish
+        run: gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --latest

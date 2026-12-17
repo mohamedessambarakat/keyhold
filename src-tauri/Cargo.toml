@@ -1,6 +1,6 @@
 [package]
 name = "keyhold"
-version = "0.2.0"
+version = "0.3.0"
 description = "Keyhold - a local password manager with 2FA codes"
 authors = ["essam"]
 license = "MIT"
@@ -31,12 +31,16 @@ tauri-plugin-clipboard-manager = "2"
 uuid = { version = "1.29.3", features = ["v4"] }
 base64ct = { version = "1", features = ["alloc"] }
 tauri-plugin-single-instance = "2"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 url = "2"
 toml_edit = "0.25"
 tokio = { version = "1", features = ["net", "sync", "macros", "rt", "time"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "charset"] }
 tauri-plugin-dialog = "2"
+tauri-plugin-updater = "2"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+psl = "2"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

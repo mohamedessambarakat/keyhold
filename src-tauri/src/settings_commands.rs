@@ -3,7 +3,9 @@
 use std::path::PathBuf;
 
 use tauri::{AppHandle, Manager};
+use serde::Serialize;
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_updater::UpdaterExt;
 use zeroize::Zeroizing;
 
 use crate::{AppState, CmdResult};
@@ -92,6 +94,65 @@ pub async fn export_csv(password: String, app: AppHandle) -> CmdResult<Option<St
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    current: String,
+    /// The newer version on offer, if any.
+    available: Option<String>,
+    notes: Option<String>,
+}
+
+/// Asks GitHub whether a newer signed release exists.
+#[tauri::command]
+pub async fn check_update(app: AppHandle) -> CmdResult<UpdateInfo> {
+    let current = app.package_info().version.to_string();
+    let update = app
+        .updater()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| format!("Couldn't check for updates: {e}"))?;
+    Ok(UpdateInfo {
+        current,
+        available: update.as_ref().map(|u| u.version.clone()),
+        notes: update.and_then(|u| u.body),
+    })
+}
+
+/// Downloads the update, checks its signature, installs it and restarts Keyhold.
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> CmdResult<()> {
+    if cfg!(debug_assertions) {
+        return Err("Dev builds don't install updates.".into());
+    }
+    // On Windows the installer exits Keyhold without returning here, so lock the vault and
+    // close Keyhold's browser right before that happens.
+    let handle = app.clone();
+    let update = app
+        .updater_builder()
+        .on_before_exit(move || {
+            handle.state::<AppState>().vault.lock().unwrap().take();
+            crate::agent_commands::close_browser(&handle);
+        })
+        .build()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| format!("Couldn't check for updates: {e}"))?
+        .ok_or("Keyhold is already up to date.")?;
+    // The plugin verifies the download against the public key in tauri.conf.json before
+    // installing, so a tampered file is refused.
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|e| format!("Couldn't install the update: {e}"))?;
+    // macOS returns here: lock first so nothing decrypted outlives the restart.
+    app.state::<AppState>().vault.lock().unwrap().take();
+    crate::agent_commands::close_browser(&app);
+    app.restart();
 }
 
 #[cfg(test)]

@@ -15,8 +15,8 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide";
-import { api, errorText, type CopyField, type Item, type ItemSummary } from "./api";
-import { loadStatus, pendingCount, renderAgentScreen } from "./agents";
+import { api, errorText, type CopyField, type Detection, type Item, type ItemSummary } from "./api";
+import { loadStatus, pendingCount, renderAgentScreen, renderFillPrompts } from "./agents";
 import { busy, button, clearToasts, h, icon, toast } from "./dom";
 import { renderSettings } from "./settings";
 
@@ -36,7 +36,7 @@ async function start() {
   });
   await api.onAgentChanged(async () => {
     if (!document.querySelector(".app")) return;
-    await loadStatus();
+    renderFillPrompts(await loadStatus());
     renderAgentBadge();
     // Don't yank a half-filled form out from under the user.
     if (view === "agent" && !document.activeElement?.closest("form")) void showAgent();
@@ -50,6 +50,7 @@ async function start() {
 function showLock(exists: boolean) {
   stopCode();
   clearToasts();
+  renderFillPrompts(null);
   view = "items";
   items = [];
   selectedId = null;
@@ -125,7 +126,13 @@ async function showApp() {
         h(
           "div",
           { class: "sidebar-head" },
-          h("div", { class: "brand" }, icon(KeyRound, 16), h("span", {}, "Keyhold")),
+          h(
+            "div",
+            { class: "brand" },
+            icon(KeyRound, 16),
+            h("span", {}, "Keyhold"),
+            h("button", { type: "button", class: "update-pill", id: "update-pill", hidden: true, onclick: () => showSettings() }),
+          ),
           button({ label: "New login (Ctrl+N)", icon: Plus, iconOnly: true, onClick: () => showForm(null) }),
         ),
         h(
@@ -182,8 +189,15 @@ async function showApp() {
     ),
   );
   await refreshList();
-  await loadStatus();
+  renderFillPrompts(await loadStatus());
   renderAgentBadge();
+  void api.checkUpdate().then((u) => {
+    const pill = document.getElementById("update-pill");
+    if (pill && u.available) {
+      pill.hidden = false;
+      pill.textContent = `Update to ${u.available}`;
+    }
+  }).catch(() => {});
   if (pendingCount()) await showAgent();
   else if (items.length) await select(items[0].id);
   else renderEmpty();
@@ -410,6 +424,21 @@ function showDetail(item: Item) {
     codeTimer = window.setInterval(tick, 1000);
   }
   if (item.url) rows.push(row("Website", h("span", { class: "url" }, item.url)));
+  const agentRow = row("Agents", h("span", { class: "muted" }, ""));
+  agentRow.hidden = true;
+  rows.push(agentRow);
+  void api.itemSharing(item.id).then((s) => {
+    if (!s) return;
+    const value = agentRow.querySelector(".row-value")!;
+    value.replaceChildren(
+      s.paused
+        ? h("span", { class: "warning-text" }, `Paused after a leak check. Review it under Agent access.`)
+        : s.website
+          ? h("span", {}, "Can log in to ", h("strong", {}, s.host), h("span", { class: "muted" }, " through Keyhold"))
+          : h("span", {}, "Can use it as ", h("span", { class: "mono grant-name" }, s.name), h("span", { class: "muted" }, ` · only with ${s.host}`)),
+    );
+    agentRow.hidden = false;
+  });
 
   pane().replaceChildren(
     h(
@@ -512,6 +541,85 @@ function showForm(item: Item | null) {
   const totp = h("input", { value: item?.totp ?? "", autocomplete: "off", spellcheck: "false", class: "mono" });
   const notes = h("textarea", { rows: 4 });
   notes.value = item?.notes ?? "";
+
+  // "Let agents use this": Keyhold works out the service from the key itself, so saving
+  // a recognized API key is all it takes. Only a recognized service can be shared.
+  const shareSwitch = h(
+    "button",
+    { type: "button", class: "switch", role: "switch", "aria-checked": "false", "aria-labelledby": "share-label" },
+    h("span", { class: "switch-knob" }),
+  );
+  const shareText = h("p", { class: "muted share-text" });
+  const shareLabel = h("span", { id: "share-label", class: "share-label" }, "Let agents use this key");
+  const shareBox = h(
+    "div",
+    { class: "share-box", hidden: true },
+    h("div", { class: "share-head" }, shareLabel, shareSwitch),
+    shareText,
+  );
+  let detection: Detection = { kind: "empty" };
+  let touched = false;
+  const setShare = (on: boolean) => shareSwitch.setAttribute("aria-checked", String(on));
+  const isShared = () => shareSwitch.getAttribute("aria-checked") === "true";
+  shareSwitch.addEventListener("click", () => {
+    if (shareSwitch.disabled) return;
+    touched = true;
+    setShare(!isShared());
+    renderShare();
+  });
+  const renderShare = () => {
+    shareBox.hidden = detection.kind === "empty";
+    const shareable = detection.kind === "service" || (detection.kind === "websiteLogin" && !!detection.site);
+    shareSwitch.disabled = !shareable;
+    shareLabel.textContent = detection.kind === "websiteLogin" ? "Let agents log in with this" : "Let agents use this key";
+    if (detection.kind === "websiteLogin") {
+      if (!detection.site) {
+        setShare(false);
+        shareText.textContent = "Add the website above to let agents log in with this.";
+      } else {
+        shareText.textContent = isShared()
+          ? `Agents can ask Keyhold to log in to ${detection.site}. You approve each login; Keyhold types the password itself, so it never appears in the agent's chat.`
+          : `Switch on to let agents ask Keyhold to log in to ${detection.site}. You approve each login.`;
+      }
+    } else if (detection.kind === "service") {
+      shareText.textContent = isShared()
+        ? `${detection.label} key. Agents can use it as "${detection.name}", only with ${detection.host}. It never appears in their chat.`
+        : detection.sensitive
+          ? `${detection.label} key that can move money or manage other keys. Switch on only if your agent really needs it.`
+          : `${detection.label} key. Switch on to let your agents use it.`;
+    } else if (detection.kind === "unknownKey") {
+      setShare(false);
+      shareText.textContent = "Keyhold doesn't recognize this key's service. If an agent asks for it, you can approve it in one click.";
+    }
+  };
+  let detectTimer: number | undefined;
+  let detectSeq = 0;
+  const detect = () => {
+    window.clearTimeout(detectTimer);
+    detectTimer = window.setTimeout(async () => {
+      // Only the newest answer counts, even if replies arrive out of order.
+      const seq = ++detectSeq;
+      const result = await api.detectService(password.value, url.value).catch((): Detection => ({ kind: "empty" }));
+      if (seq !== detectSeq) return;
+      detection = result;
+      // New everyday API keys are shared by default; live/admin keys and website logins
+      // are opt-in. A choice the user made sticks.
+      if (detection.kind === "service" && !detection.sensitive && !touched && !item) setShare(true);
+      renderShare();
+    }, 250);
+  };
+  password.addEventListener("input", detect);
+  url.addEventListener("input", detect);
+  if (item) {
+    void api.itemSharing(item.id).then((s) => {
+      // The switch reflects only access it made itself; approvals made by hand stay as they are.
+      setShare(!!s?.auto);
+      detect();
+    });
+  } else {
+    detect();
+  }
+
   const error = h("p", { class: "form-error", role: "alert" });
   const save = button({ label: item ? "Save changes" : "Save login", variant: "primary", type: "submit" });
 
@@ -531,6 +639,7 @@ function showForm(item: Item | null) {
       h("div", { class: "input-with-action" }, password, reveal),
     ),
     field("Website", url),
+    shareBox,
     field("2FA setup key", totp, "Paste the key the site shows when you turn on 2FA, or its otpauth:// link."),
     field("Notes", notes),
     error,
@@ -548,7 +657,7 @@ function showForm(item: Item | null) {
       return title.focus();
     }
     try {
-      const id = await busy(save, () =>
+      const result = await busy(save, () =>
         api.saveItem({
           id: item?.id ?? null,
           title: title.value,
@@ -557,11 +666,27 @@ function showForm(item: Item | null) {
           url: url.value,
           totp: totp.value,
           notes: notes.value,
+          // Only a recognized key has a switch; anything else keeps its agent access as is.
+          // Only send a choice the user made (or a new login's default), so saving an edit never
+          // quietly rewrites agent access.
+          shareWithAgents:
+            (touched || !item) && (detection.kind === "service" || (detection.kind === "websiteLogin" && detection.site))
+              ? isShared()
+              : null,
         }),
       );
       await refreshList();
-      await select(id);
-      toast(item ? "Changes saved." : "Login saved.");
+      await select(result.id);
+      toast(
+        result.agentAccessTurnedOn
+          ? `Saved. Agent access is now on: connect your agent once under Agent access.`
+          : result.sharedAs
+            ? `Saved. Agents can use it as "${result.sharedAs}".`
+            : item
+              ? "Changes saved."
+              : "Login saved.",
+        { ms: result.agentAccessTurnedOn ? 7000 : 4000 },
+      );
     } catch (err) {
       error.textContent = errorText(err);
     }

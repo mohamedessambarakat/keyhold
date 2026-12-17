@@ -77,6 +77,8 @@ input, textarea {
   transition: border-color var(--dur-fast);
 }
 textarea { height: auto; padding: 8px 10px; resize: vertical; }
+/* Keyhold has its own show/hide button; hide the browser's built-in one. */
+input::-ms-reveal, input::-ms-clear { display: none; }
 input:hover, textarea:hover { border-color: #34383c; }
 input:focus-visible, textarea:focus-visible { outline: none; border-color: var(--accent); }
 .input-with-action { display: flex; gap: 6px; }
@@ -108,6 +110,12 @@ input:focus-visible, textarea:focus-visible { outline: none; border-color: var(-
 .sidebar-head { display: flex; align-items: center; justify-content: space-between; padding: 12px 12px 8px 16px; }
 .brand { display: flex; align-items: center; gap: 8px; font-weight: 600; }
 .brand svg { color: var(--accent); }
+.update-pill {
+  margin-left: 4px; border: 0; border-radius: 999px; padding: 2px 8px; cursor: pointer;
+  font: inherit; font-size: 11.5px; font-weight: 600;
+  color: var(--accent-ink); background: var(--accent); animation: rise var(--dur) var(--ease);
+}
+.update-pill[hidden] { display: none; }
 .search { position: relative; margin: 0 12px 8px; display: block; }
 .search svg { position: absolute; left: 10px; top: 50%; translate: 0 -50%; color: var(--muted); pointer-events: none; }
 .search input { padding-left: 32px; background: var(--bg); }
@@ -236,6 +244,28 @@ input:focus-visible, textarea:focus-visible { outline: none; border-color: var(-
 .request-title strong { font-weight: 600; }
 .request-reason { font-style: normal; }
 .access-form { display: grid; gap: 12px; }
+#fill-prompts {
+  position: fixed; top: 16px; right: 16px; z-index: 20; display: grid; gap: 10px; width: min(420px, calc(100vw - 32px));
+}
+.fill-prompt {
+  gap: 10px; background: var(--surface-2); border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.5); animation: rise var(--dur) var(--ease);
+}
+.fill-url {
+  font-size: 12.5px; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--bg);
+  overflow-wrap: anywhere; color: var(--text);
+}
+.fill-note { font-size: 13px; }
+.share-box {
+  display: grid; gap: 6px; padding: 12px 14px; border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--border)); background: var(--surface);
+}
+.share-box[hidden] { display: none; }
+.share-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.share-label { font-weight: 500; }
+.share-text { font-size: 13px; }
+.warning-text { color: var(--warning); }
+.row[hidden] { display: none; }
 .access-form > .hint { margin-top: -4px; }
 .access-details { border-top: 1px solid var(--border); padding-top: 10px; }
 .access-details > summary { cursor: pointer; color: var(--muted); font-size: 13px; font-weight: 500; width: max-content; }

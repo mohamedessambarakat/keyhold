@@ -26,7 +26,36 @@ export interface Item {
   updatedAt: number;
 }
 
-export type ItemInput = Omit<Item, "id" | "updatedAt"> & { id: string | null };
+export type ItemInput = Omit<Item, "id" | "updatedAt"> & { id: string | null; shareWithAgents?: boolean | null };
+
+export interface SaveResult {
+  id: string;
+  sharedAs: string | null;
+  agentAccessTurnedOn: boolean;
+}
+
+export type Detection =
+  | { kind: "service"; label: string; host: string; name: string; sensitive: boolean }
+  | { kind: "websiteLogin"; site: string | null }
+  | { kind: "unknownKey" }
+  | { kind: "empty" };
+
+export interface Sharing {
+  name: string;
+  host: string;
+  paused: boolean;
+  website: boolean;
+  auto: boolean;
+}
+
+export interface FillRequest {
+  id: string;
+  login: string;
+  site: string;
+  url: string;
+  agent: string;
+  createdAt: number;
+}
 
 export interface Code {
   code: string;
@@ -40,7 +69,8 @@ export type Auth =
   | { kind: "bearer" }
   | { kind: "basic" }
   | { kind: "header"; name: string }
-  | { kind: "query"; name: string };
+  | { kind: "query"; name: string }
+  | { kind: "website" };
 
 export interface AgentInfo {
   id: string;
@@ -87,6 +117,7 @@ export interface AgentStatus {
   running: boolean;
   url: string;
   pending: AccessRequest[];
+  fills: FillRequest[];
   grants: GrantView[];
   activity: Activity[];
 }
@@ -114,7 +145,9 @@ export const api = {
   lock: () => invoke<void>("lock"),
   listItems: () => invoke<ItemSummary[]>("list_items"),
   getItem: (id: string) => invoke<Item>("get_item", { id }),
-  saveItem: (input: ItemInput) => invoke<string>("save_item", { input }),
+  saveItem: (input: ItemInput) => invoke<SaveResult>("save_item", { input }),
+  detectService: (password: string, url: string) => invoke<Detection>("detect_service", { password, url }),
+  itemSharing: (id: string) => invoke<Sharing | null>("item_sharing", { id }),
   deleteItem: (id: string) => invoke<void>("delete_item", { id }),
   restoreItem: (item: Item) => invoke<void>("restore_item", { item }),
   totpCode: (id: string) => invoke<Code>("totp_code", { id }),
@@ -129,12 +162,16 @@ export const api = {
   agentResetToken: () => invoke<void>("agent_reset_token"),
   agentApprove: (input: ApproveInput) => invoke<void>("agent_approve", { input }),
   agentDeny: (requestId: string) => invoke<void>("agent_deny", { requestId }),
+  agentAnswerFill: (id: string, allow: boolean) => invoke<void>("agent_answer_fill", { id, allow }),
   agentRemoveGrant: (id: string) => invoke<void>("agent_remove_grant", { id }),
   agentResumeGrant: (id: string) => invoke<void>("agent_resume_grant", { id }),
   agentPreset: (host: string) => invoke<{ host: string; name: string; auth: Auth }>("agent_preset", { host }),
   agentPresets: () => invoke<Preset[]>("agent_presets"),
+  agentMatchingLogins: (host: string) => invoke<string[]>("agent_matching_logins", { host }),
   changeMasterPassword: (current: string, next: string) => invoke<void>("change_master_password", { current, new: next }),
   exportBackup: () => invoke<string | null>("export_backup"),
+  checkUpdate: () => invoke<{ current: string; available: string | null; notes: string | null }>("check_update"),
+  installUpdate: () => invoke<void>("install_update"),
   exportCsv: (password: string) => invoke<string | null>("export_csv", { password }),
   onAgentChanged: (fn: () => void) => listen("agent-changed", fn),
   onLocked: (fn: () => void) => listen("locked", fn),

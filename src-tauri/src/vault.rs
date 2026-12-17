@@ -96,6 +96,8 @@ pub enum Auth {
     Header { name: String },
     /// `?<name>=<password>`
     Query { name: String },
+    /// A website login: Keyhold types it into Keyhold's browser on this site only.
+    Website,
 }
 
 /// The user's approval for agents to use one login's password with one host.
@@ -114,6 +116,10 @@ pub struct Grant {
     /// resumes it, so leak checks can't be used to guess the secret piece by piece.
     #[serde(default)]
     pub paused: bool,
+    /// Created by the login's own "Let agents use this" switch. Only these follow the
+    /// switch; access the user approved by hand is never rewritten by editing the login.
+    #[serde(default)]
+    pub auto: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -282,6 +288,62 @@ impl Vault {
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Makes one login's agent access match `desired` (name, host, auth): `None` removes it.
+    /// An existing grant for the same host is kept as is, pause included, so re-saving a
+    /// login never silently resumes access. Returns the name agents use, if shared.
+    pub fn set_item_sharing(&mut self, item_id: &str, desired: Option<(&str, &str, Auth)>) -> Result<Option<String>, Error> {
+        let before = self.contents.grants.clone();
+        let mine = |g: &Grant| g.item_id == item_id && g.auto;
+        let result = match desired {
+            None => {
+                self.contents.grants.retain(|g| !mine(g));
+                None
+            }
+            Some((name, host, auth)) => {
+                if let Some(g) = self.contents.grants.iter().find(|g| mine(g) && g.host == host && g.auth == auth) {
+                    let name = g.name.clone();
+                    self.contents.grants.retain(|g| !mine(g) || (g.host == host && g.auth == auth));
+                    Some(name)
+                } else {
+                    self.contents.grants.retain(|g| !mine(g));
+                    // Two GitHub tokens become github and github-2.
+                    let mut unique = name.to_string();
+                    let mut n = 2;
+                    while self.grant_by_name(&unique).is_some() {
+                        unique = format!("{name}-{n}");
+                        n += 1;
+                    }
+                    let mut id = [0u8; 16];
+                    random(&mut id);
+                    self.contents.grants.push(Grant {
+                        id: id.iter().map(|b| format!("{b:02x}")).collect(),
+                        name: unique.clone(),
+                        item_id: item_id.into(),
+                        host: host.into(),
+                        auth,
+                        created_at: 0,
+                        paused: false,
+                        auto: true,
+                    });
+                    Some(unique)
+                }
+            }
+        };
+        let changed = self.contents.grants.len() != before.len()
+            || self.contents.grants.iter().zip(&before).any(|(a, b)| a.id != b.id);
+        if changed && let Err(e) = self.save() {
+            self.contents.grants = before;
+            return Err(e);
+        }
+        Ok(result)
+    }
+
+    /// This login's agent access: its switch-made grant first, else one approved by hand.
+    pub fn item_sharing(&self, item_id: &str) -> Option<&Grant> {
+        let of_item = || self.contents.grants.iter().filter(|g| g.item_id == item_id);
+        of_item().find(|g| g.auto).or_else(|| of_item().next())
     }
 
     pub fn set_grant_paused(&mut self, id: &str, paused: bool) -> Result<(), Error> {
@@ -613,6 +675,7 @@ mod tests {
             auth: Auth::Bearer,
             created_at: 0,
             paused: false,
+            auto: false,
         }
     }
 
@@ -683,6 +746,32 @@ mod tests {
         let mut lines = csv.lines();
         assert!(lines.next().unwrap().starts_with("folder,favorite,type,name"));
         assert!(csv.contains(",,login,\"Say \"\"hi\"\", ok\",\"line one\nline two\",,0,\"\",\"user@example.com\",\"s3cret-pass\",\"\""), "{}", csv.as_str());
+    }
+
+    #[test]
+    fn item_sharing_follows_the_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, mut vault) = new_vault(&dir);
+        vault.upsert(login("a")).unwrap();
+        vault.upsert(login("b")).unwrap();
+        let gh = || Some(("github", "api.github.com", Auth::Bearer));
+        assert_eq!(vault.set_item_sharing("a", gh()).unwrap().as_deref(), Some("github"));
+        // Re-saving keeps the same grant; a second GitHub login gets its own name.
+        assert_eq!(vault.set_item_sharing("a", gh()).unwrap().as_deref(), Some("github"));
+        assert_eq!(vault.set_item_sharing("b", gh()).unwrap().as_deref(), Some("github-2"));
+        assert_eq!(vault.grants().len(), 2);
+        // A paused grant stays paused when the login is saved again.
+        let id = vault.item_sharing("a").unwrap().id.clone();
+        vault.set_grant_paused(&id, true).unwrap();
+        vault.set_item_sharing("a", gh()).unwrap();
+        assert!(vault.item_sharing("a").unwrap().paused);
+        // Turning sharing off removes it, and it's saved.
+        vault.set_item_sharing("b", None).unwrap();
+        assert!(Vault::open(&path, PW).unwrap().item_sharing("b").is_none());
+        // Access approved by hand survives the switch being turned off.
+        vault.add_grant(grant("by-hand", "a")).unwrap();
+        vault.set_item_sharing("a", None).unwrap();
+        assert_eq!(vault.item_sharing("a").unwrap().name, "by-hand");
     }
 
     #[test]

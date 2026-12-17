@@ -33,6 +33,10 @@ npm run tauri dev      # run
 npm run tauri build    # installer in src-tauri/target/release/bundle
 ```
 
+## Updates
+
+Keyhold checks for a new version when it starts. When one is available, an **Update** pill appears next to its name. Settings → Updates installs it and restarts Keyhold. Updates are signed, and Keyhold refuses any file whose signature doesn't match.
+
 ## Settings
 
 The gear next to **Lock** opens Settings:
@@ -50,17 +54,22 @@ The gear next to **Lock** opens Settings:
 
 ## Agent access
 
-AI agents (Claude Code, Codex, Cursor or any MCP-capable agent) can *use* logins you approve without ever seeing the passwords.
+AI agents (Claude Code, Codex, Cursor or any MCP-capable agent) can *use* your logins without ever seeing the passwords.
 
-1. Open **Agent access** in the sidebar and switch it on. Keyhold listens on `127.0.0.1:7457`, this computer only.
-2. Click **Connect** next to your agent, then start a new agent session. For other agents, **Copy setup** and paste it into their MCP settings.
-3. The agent calls `request_access` for the API it needs. You pick the login and approve it, and it may then call `http_request`.
+1. Open **Agent access** in the sidebar and click **Connect** next to your agent, once. Start a new agent session.
+2. Save a login and leave **Let agents use this** on. Keyhold recognizes the kind of secret by itself:
+   - **API keys** (GitHub, OpenAI, Anthropic, Gemini, Stripe, Vercel, Cloudflare, Instagram/Facebook Graph): the agent calls `http_request`, and Keyhold sends the key to that service's API only.
+   - **Website logins** (for example your Instagram password, off until you switch it on): the agent calls `open_browser`, goes to the sign-in page in Keyhold's browser with its own browser tool, then calls `log_in`. Keyhold shows you the exact page and waits for **Allow**. Then it checks the page is really that site (https, same owner) and fills the username, password and 2FA code itself. Change-password and sign-up pages are refused.
+3. Keys Keyhold doesn't recognize: the agent asks with `request_access`, and you approve it in one click under Agent access.
+
+Website logins need Google Chrome or Microsoft Edge. Keyhold runs it with its own profile, so it never touches your everyday browser. Agent access listens on `127.0.0.1:7457`, this computer only.
 
 Keyhold sends each request over HTTPS to the approved host only, attaches the password itself and removes it from the response. Scripts can use the same access at `http://127.0.0.1:7457/proxy/<name>/<path>` with the `X-Keyhold-Token` header.
 
 What it does not protect against:
 - An approved API that exposes the credential in a transformed form Keyhold can't recognise.
 - A malicious program on this computer reading the agent token from an agent's config. That token only lets it *use* approved access while Keyhold is unlocked, never read passwords. **Reset agent token** cuts every agent off.
+- Website logins: the agent drives the same browser Keyhold fills. The password never appears in the agent's chat or tool results, but an agent deliberately scripting the page could read a filled field, and once logged in it can do anything you can on that site. That's why each login needs your approval. Keyhold's browser runs on a localhost port while it's open (it closes when Keyhold locks), so other programs on this computer could drive it meanwhile.
 - Agents that can run shell commands as you are not sandboxed by Keyhold. They could read Keyhold's files or script its window. "Use without seeing" holds for the MCP tools, not for an agent with full control of your account.
 - "Use" means everything the credential allows, including creating new keys through that API. New keys come back unhidden.
 - Hosts shared by many owners (for example `storage.googleapis.com`) can lead the request to content someone else controls. Approve specific API hosts.

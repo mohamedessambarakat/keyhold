@@ -13,6 +13,24 @@ use serde_json::{json, Value};
 /// installed app's agents rely on.
 const ENTRY: &str = if cfg!(debug_assertions) { "keyhold-dev" } else { "keyhold" };
 
+/// The agent's browser tool, attached to Keyhold's browser for website logins.
+const BROWSER_ENTRY: &str = if cfg!(debug_assertions) { "keyhold-browser-dev" } else { "keyhold-browser" };
+/// Pinned so a new upstream release can't change what runs on the user's machine unseen.
+const PLAYWRIGHT_MCP: &str = "@playwright/mcp@0.0.87";
+
+/// How to start Playwright MCP attached to Keyhold's browser. npx is a .cmd shim on
+/// Windows, which only cmd can launch.
+fn browser_command() -> (String, Vec<String>) {
+    let mut args = vec!["-y".to_string(), PLAYWRIGHT_MCP.to_string(), "--cdp-endpoint".to_string(), crate::browser::cdp_endpoint()];
+    if cfg!(windows) {
+        let mut a = vec!["/c".to_string(), "npx".to_string()];
+        a.append(&mut args);
+        ("cmd".into(), a)
+    } else {
+        ("npx".into(), args)
+    }
+}
+
 const SANDBOX_MSG: &str =
     "Dev builds don't change your real Claude Code config. Set KEYHOLD_DEV_REAL_AGENTS=1 to allow it.";
 
@@ -88,9 +106,14 @@ pub fn connect(p: &Paths, id: &str, url: &str, token: &str) -> Result<(), String
         "claude-code" => {
             // Claude Code rewrites ~/.claude.json constantly; its own CLI is the safe writer.
             let _ = run_claude(&["mcp", "remove", ENTRY, "--scope", "user"]);
+            let _ = run_claude(&["mcp", "remove", BROWSER_ENTRY, "--scope", "user"]);
             let auth = format!("Authorization: Bearer {token}");
             let who = "X-Keyhold-Agent: Claude Code";
-            run_claude(&["mcp", "add", "--transport", "http", "--scope", "user", ENTRY, url, "--header", &auth, "--header", who])
+            run_claude(&["mcp", "add", "--transport", "http", "--scope", "user", ENTRY, url, "--header", &auth, "--header", who])?;
+            let (cmd, args) = browser_command();
+            let mut add = vec!["mcp", "add", "--scope", "user", BROWSER_ENTRY, "--", cmd.as_str()];
+            add.extend(args.iter().map(String::as_str));
+            run_claude(&add)
         }
         "codex" => edit_codex(&p.codex_toml(), Some((url, token))),
         "cursor" => edit_json(&p.cursor_json(), Some((url, token, "Cursor"))),
@@ -101,7 +124,10 @@ pub fn connect(p: &Paths, id: &str, url: &str, token: &str) -> Result<(), String
 pub fn disconnect(p: &Paths, id: &str) -> Result<(), String> {
     match id {
         "claude-code" if p.sandboxed => Err(SANDBOX_MSG.into()),
-        "claude-code" => run_claude(&["mcp", "remove", ENTRY, "--scope", "user"]),
+        "claude-code" => {
+            let _ = run_claude(&["mcp", "remove", BROWSER_ENTRY, "--scope", "user"]);
+            run_claude(&["mcp", "remove", ENTRY, "--scope", "user"])
+        }
         "codex" => edit_codex(&p.codex_toml(), None),
         "cursor" => edit_json(&p.cursor_json(), None),
         _ => Err("Unknown agent.".into()),
@@ -110,11 +136,15 @@ pub fn disconnect(p: &Paths, id: &str) -> Result<(), String> {
 
 /// The config any other MCP-capable agent needs, for copy and paste.
 pub fn snippet(url: &str, token: &str) -> String {
+    let (cmd, args) = browser_command();
     serde_json::to_string_pretty(&json!({
-        "mcpServers": {ENTRY: {"type": "http", "url": url, "headers": {
-            "Authorization": format!("Bearer {token}"),
-            "X-Keyhold-Agent": "Other agent",
-        }}}
+        "mcpServers": {
+            ENTRY: {"type": "http", "url": url, "headers": {
+                "Authorization": format!("Bearer {token}"),
+                "X-Keyhold-Agent": "Other agent",
+            }},
+            BROWSER_ENTRY: {"command": cmd, "args": args},
+        }
     }))
     .unwrap_or_default()
 }
@@ -196,9 +226,12 @@ fn edit_json(path: &Path, entry: Option<(&str, &str, &str)>) -> Result<(), Strin
                 ENTRY.into(),
                 json!({"url": url, "headers": {"Authorization": format!("Bearer {token}"), "X-Keyhold-Agent": who}}),
             );
+            let (cmd, args) = browser_command();
+            servers.insert(BROWSER_ENTRY.into(), json!({"command": cmd, "args": args}));
         }
         None => {
             servers.remove(ENTRY);
+            servers.remove(BROWSER_ENTRY);
         }
     }
     write_with_backup(path, &(serde_json::to_string_pretty(&root).unwrap_or_default() + "\n"))
@@ -232,10 +265,20 @@ fn edit_codex(path: &Path, entry: Option<(&str, &str)>) -> Result<(), String> {
             headers.insert("X-Keyhold-Agent", "Codex".into());
             t.insert("http_headers", toml_edit::value(headers));
             servers.insert(ENTRY, toml_edit::Item::Table(t));
+            let (cmd, args) = browser_command();
+            let mut b = toml_edit::Table::new();
+            b.insert("command", toml_edit::value(cmd));
+            let mut arr = toml_edit::Array::new();
+            for a in args {
+                arr.push(a);
+            }
+            b.insert("args", toml_edit::value(arr));
+            servers.insert(BROWSER_ENTRY, toml_edit::Item::Table(b));
         }
         None => {
             if let Some(servers) = doc.get_mut("mcp_servers").and_then(|s| s.as_table_mut()) {
                 servers.remove(ENTRY);
+                servers.remove(BROWSER_ENTRY);
             }
         }
     }
@@ -310,6 +353,7 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("# my settings") && text.contains("[mcp_servers.other]"));
         assert!(text.contains(&format!("[mcp_servers.{ENTRY}]")));
+        assert!(text.contains(&format!("[mcp_servers.{BROWSER_ENTRY}]")) && text.contains("--cdp-endpoint"), "{text}");
         assert!(text.contains(r#"http_headers = { Authorization = "Bearer tok", X-Keyhold-Agent = "Codex" }"#), "{text}");
         assert!(toml_has_entry(&path));
 
