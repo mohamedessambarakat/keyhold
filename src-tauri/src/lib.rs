@@ -92,10 +92,14 @@ struct SaveResult {
 }
 
 /// Where the vault and settings live. Dev builds get their own folder, so running or
-/// testing a dev build can never touch the installed app's vault.
+/// testing a dev build can never touch the installed app's vault. Dev builds also accept
+/// `KEYHOLD_DATA_DIR`, so end-to-end tests run on a throwaway vault.
 pub(crate) fn data_dir(app: &AppHandle) -> tauri::Result<PathBuf> {
     let dir = app.path().app_data_dir()?;
     if cfg!(debug_assertions) {
+        if let Some(custom) = std::env::var_os("KEYHOLD_DATA_DIR").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(custom));
+        }
         let name = format!("{}.dev", dir.file_name().and_then(|n| n.to_str()).unwrap_or("keyhold"));
         Ok(dir.with_file_name(name))
     } else {
